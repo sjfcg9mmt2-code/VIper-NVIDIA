@@ -1,4 +1,32 @@
-# VIctory on NVIDIA
+# VIper V10 — Convergence
+
+**Experimental Windows compatibility-layer development, focused on NVIDIA RTX performance and rendering correctness.**
+
+VIper V10 builds on VIctory-NVIDIA and its foxhound lineage. Our goal is measurable improvements in rendered frame rate, frame pacing and visual correctness, while preserving upstream attribution and reproducible testing.
+
+## Development status
+
+V10.0 is a pinned upstream performance baseline, not a completed renderer rewrite. The earlier VIper V9.2d experiments remain separate; their changes have not yet been merged here.
+
+| Workstream | Status |
+| --- | --- |
+| Performance baseline | Benchmark protocol ready; hardware results pending |
+| Descriptor and memory transfer improvements | Upstream implementations under evaluation |
+| Depth, facial geometry and lighting | Correctness comparison pending |
+| Wave64 translation | Existing experimental work separate; unresolved shaders remain |
+| DLSS and frame generation | Inherited upstream capabilities; not independently benchmarked |
+
+We target stable 30 rendered FPS, not a guaranteed result. Upscaled rendering and generated frames are reported separately. Changes must demonstrate repeatable gains without major visual regressions.
+
+See [V10 benchmark protocol](docs/viper-v10-baseline.md) for the test procedure and known limitations.
+
+## Project lineage and upstream documentation
+
+VIper is an independent experimental branch of VIctory-NVIDIA, not an official NVIDIA product. All upstream credits and GPL-3.0-or-later licensing remain applicable. The following original documentation is retained for build instructions, upstream findings, limitations and attribution. Its performance figures are upstream reports, not VIper V10 results.
+
+---
+
+## VIctory on NVIDIA — upstream documentation
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
