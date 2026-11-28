@@ -6,6 +6,18 @@ card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
 default. **`VICTORY_AMBIENT=1`** puts an estimate of that light in its place
 for next to nothing (below).
 
+## VIper V10.2 correctness-first roadmap (2026-11-28)
+
+The existing software BVH path remains experimental and off by default. Do not combine RT enablement with the V10.2 performance A/B test. Keep CPU buffer readback enabled.
+
+- First prove compacted-size readback belongs to the correct build and allocation generation. Instrument the producer submission, fence completion, landed byte range, and consumer allocation. A size from an older generation must never be treated as the current one.
+- Validate build and copy destinations against their allocated capacity before dispatch, including overlap with live neighbouring structures. Track rejection and missing-page counts. Quarantine is an isolated diagnostic, not a playable RT mode.
+- Exercise the existing Rust BVH reference and emitted DXIL comparisons; extend to dynamic build/refit and stale-size/overlap regressions. Require repeatable scenes and no corrupted structures or device loss before enabling more trace passes.
+- Only after correctness, profile build/refit and traversal separately; investigate persistent static structures, safe reuse of unchanged dynamic structures, and selective trace workload reduction. A direct DXR rewrite would need geometry extraction and matching the title's traversal semantics, not just a switch.
+- Keep the ambient and reflection estimates as the default fallback. No automatic mid-frame toggling or claim of safe real RT until the above gates have passed.
+
+This is a development plan, not a completed ray-tracing fix.
+
 ## What the title does
 
 The title's indirect light (probes, bounce, reflections) and the
