@@ -1,7 +1,7 @@
 # V11 controlled experiments. Compare the same scene, same camera and same duration.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('baseline','retire','geometry')][string]$Stage = 'baseline'
+    [ValidateSet('baseline','retire','geometry','repair')][string]$Stage = 'baseline'
 )
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw 'Title executable not found.' }
@@ -26,6 +26,7 @@ $more = @{
     VICTORY_BVH_BUILDER = '0'
     VICTORY_V11_ASYNC_RETIRE = $(if ($Stage -eq 'retire') { '1' } else { '0' })
     VICTORY_V11_STRICT_GEOMETRY = $(if ($Stage -eq 'geometry') { '1' } else { '0' })
+    VICTORY_V11_REPAIR_UNREADABLE = $(if ($Stage -eq 'repair') { '1' } else { '0' })
 }
 Write-Host "V11 experiment: $Stage; DLSS Quality; no frame generation; CPU readback enabled"
 # Keep all other settings identical, including the mapped-memory budget.
