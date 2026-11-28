@@ -4432,11 +4432,8 @@ impl Host {
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
-        // Membership by live Arc identity; preserve the original order of
-        // the declared ranges and picked reads.
-        let declared_keys: ByCopy<()> = declared.iter().map(|(s, _)| (Arc::as_ptr(s) as usize, ())).collect();
         let looked: Vec<&crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared_keys.contains_key(&(Arc::as_ptr(&l.0) as usize))).collect();
+            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4457,17 +4454,15 @@ impl Host {
         let work = work.as_mut()?;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
-        let mut whole: ByCopy<()> = ByCopy::default();
-        let mut dirty_keys: ByCopy<()> = dirty.iter().map(|(s, _)| (Arc::as_ptr(s) as usize, ())).collect();
+        let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
-                let key = Arc::as_ptr(shadow) as usize;
-                whole.insert(key, ());
-                if dirty_keys.insert(key, ()).is_none() {
+                whole.push(shadow.clone());
+                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
                 }
             }
@@ -4547,7 +4542,7 @@ impl Host {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.contains_key(&(Arc::as_ptr(shadow) as usize)) {
+                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
                             // (In order: the next of the same piece, of the
@@ -4917,18 +4912,8 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                // Combine only physically adjacent source AND destination
-                // intervals of the same live resource. Keep the piece
-                // metadata, hashes, validation, order and fences unchanged.
-                let copies = check.as_ref().map_or(&pieces, |c| &c.copies);
-                for run in copies.chunk_by(|a, b| {
-                    std::sync::Arc::ptr_eq(&a.0, &b.0)
-                        && a.2 == b.1
-                        && a.3.checked_add((a.2 - a.1) as u64) == Some(b.3)
-                }) {
-                    let (shadow, lo, _, at) = &run[0];
-                    let hi = run[run.len() - 1].2;
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (hi - *lo) as u64);
+                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
+                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5066,16 +5051,11 @@ impl Host {
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
-                let mut by_copy: ByCopy<usize> = ByCopy::default();
                 for flight in &flights {
                     for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        match by_copy.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(at) => back[*at.get()].1.extend_from_slice(ranges),
-                            std::collections::hash_map::Entry::Vacant(at) => {
-                                at.insert(back.len());
-                                back.push((shadow.clone(), ranges.clone()));
-                            }
+                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                            Some((_, all)) => all.extend_from_slice(ranges),
+                            None => back.push((shadow.clone(), ranges.clone())),
                         }
                     }
                 }

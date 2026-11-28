@@ -140,25 +140,6 @@ fn ahead_contains(ranges: &[(usize, usize)], first: usize, last: usize) -> bool 
     at != 0 && last <= ranges[at - 1].1
 }
 
-/// Incremental counterpart of index_ahead, used while discovering more
-/// successful kernel queries. Never joins two separate queries.
-fn add_ahead_range(index: &mut BTreeMap<usize, usize>, first: usize, last: usize) {
-    if ahead_tree_contains(index, first, last) {
-        return;
-    }
-    while let Some((&start, &end)) = index.range(first..).next() {
-        if end > last {
-            break;
-        }
-        index.remove(&start);
-    }
-    index.insert(first, last);
-}
-
-fn ahead_tree_contains(index: &BTreeMap<usize, usize>, first: usize, last: usize) -> bool {
-    index.range(..=first).next_back().is_some_and(|(_, &end)| end >= last)
-}
-
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
@@ -595,9 +576,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
-    let mut ahead: BTreeMap<usize, usize> = {
+    let mut ahead = {
         let mut j = journal_mut();
-        std::mem::take(&mut j.ahead).into_iter().collect()
+        std::mem::take(&mut j.ahead)
     };
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -610,11 +591,11 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead_tree_contains(&ahead, first, last)
+        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
-            add_ahead_range(&mut ahead, first, last);
+            ahead.push((first, last));
         }
     }
     note_hot(&written);
@@ -629,7 +610,8 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
-    j.ahead = ahead.into_iter().collect();
+    index_ahead(&mut ahead);
+    j.ahead = ahead;
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -3282,24 +3264,6 @@ pub(crate) mod test_books {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
-
-    #[test]
-    fn incremental_ahead_matches_every_original_query() {
-        let mut original = Vec::new();
-        let mut index = BTreeMap::new();
-        for i in 0..256 {
-            let first = (i * 37) % 64;
-            let last = first + (i * 17) % 32 + 1;
-            original.push((first, last));
-            add_ahead_range(&mut index, first, last);
-            for a in 0..96 {
-                for b in a..96 {
-                    assert_eq!(ahead_tree_contains(&index, a, b),
-                        original.iter().any(|&(x, y)| x <= a && b <= y));
-                }
-            }
-        }
-    }
 
     #[test]
     fn indexed_ahead_preserves_original_containment() {
