@@ -3256,11 +3256,32 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     stale_of(spans)
 }
 
+// V11 ownership census: count candidates already owned by a flight,
+// and those requiring a settle before a title refresh can proceed.
+// Count only overlapping ranges with a real stale/unknown dependency.
+static OWNERSHIP_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn strict_geometry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V11_STRICT_GEOMETRY").is_some_and(|v| v == "1"))
+}
+
 /// Of `spans` (a copy shaders may be writing, and the span of what a
 /// submission refreshes of it), those [`stale_under_flights`] answers.
 fn stale_of(
     mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 ) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    OWNERSHIP_STATS[0].fetch_add(spans.len() as u64, Ordering::Relaxed);
+    if strict_geometry() {
+        // In this controlled correctness experiment, never modify the
+        // overlapping CPU/GPU reference while that flight owns it. Only
+        // conflicting or unknown writes wait; known-clean reads retain
+        // the original fast path.
+        spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
+        OWNERSHIP_STATS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        OWNERSHIP_STATS[2].fetch_add(spans.iter().map(|(_, from, to)| (*to - *from) as u64).sum(), Ordering::Relaxed);
+        return spans;
+    }
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -3270,6 +3291,7 @@ fn stale_of(
         // before: hundreds of short runs each, at about 1.5 us a run.
         let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
         spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        OWNERSHIP_STATS[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         return spans;
     }
     spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
@@ -3902,6 +3924,12 @@ fn late_line(frames: f64) {
         w[0], w[1], w[2], w[3]/1000.0,
         std::env::var_os("VICTORY_V11_ASYNC_RETIRE").is_some_and(|v| v == "1"),
         crate::residency::pressured()
+    );
+    let own = std::array::from_fn::<_, 4, _>(|i| OWNERSHIP_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let unreadable = crate::shadow::unreadable_under_stats() as f64 / frames;
+    tracing::info!(
+        "V11 ownership per frame: {:.1} candidate spans, {:.1} strict conflicts ({:.3} MiB), {:.1} merge fallbacks, {:.1} unreadable pages; strict={}",
+        own[0], own[1], own[2]/(1 << 20) as f64, own[3], unreadable, strict_geometry()
     );
     crate::land::log(frames);
     if place::on() {
