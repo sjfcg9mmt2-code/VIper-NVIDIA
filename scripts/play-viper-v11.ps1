@@ -1,7 +1,7 @@
 # V11 controlled experiments. Compare the same scene, same camera and same duration.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('baseline','retire','geometry','repair','all','v113','v114')][string]$Stage = 'geometry',
+    [ValidateSet('baseline','retire','geometry','repair','all','v113','v114','v115')][string]$Stage = 'geometry',
     [switch]$FineOwnership,
     [switch]$Lighting,
     [switch]$ShadowFilter,
@@ -14,7 +14,14 @@ param(
     [switch]$HalfReflection,
     [switch]$CameraLight,
     [switch]$TemporalInputs,
-    [switch]$IndexedLanding
+    [switch]$IndexedLanding,
+    [switch]$OwnershipRetry,
+    [switch]$RefreshSchedule,
+    [switch]$ShadowCensus,
+    [switch]$ReflectionProvenance,
+    [switch]$LocalEnergy,
+    [switch]$TemporalCensus,
+    [ValidateSet('Ownership','Refresh','Shadow','Reflection','Lighting','Temporal')][string[]]$DisableV115 = @()
 )
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw 'Title executable not found.' }
@@ -38,20 +45,26 @@ $more = @{
     VICTORY_REFRESH_CHUNK = '1'
     VICTORY_BVH_BUILDER = '0'
     VICTORY_V11_ASYNC_RETIRE = $(if ($Stage -eq 'retire') { '1' } else { '0' })
-    VICTORY_V11_STRICT_GEOMETRY = $(if ($Stage -in @('geometry','all','v113','v114')) { '1' } else { '0' })
-    VICTORY_V11_FINE_OWNERSHIP = $(if ($FineOwnership -or $Stage -in @('all','v113','v114')) { '1' } else { '0' })
-    VICTORY_V11_LIGHTING = $(if ($Lighting -or $Stage -in @('all','v113','v114')) { '1' } else { '0' })
-    VICTORY_V11_SHADOW_FILTER = $(if ($ShadowFilter -or $Stage -in @('all','v113','v114')) { '1' } else { '0' })
-    VICTORY_V113_DEPTH = $(if ($DepthFix -or $Stage -in @('v113','v114')) { '1' } else { '0' })
-    VICTORY_V113_REFLECTION = $(if ($ReflectionFix -or $Stage -in @('v113','v114')) { '1' } else { '0' })
-    VICTORY_V113_DLSS = $(if ($DlssFix -or $Stage -in @('v113','v114')) { '1' } else { '0' })
-    VICTORY_V113_STATIC_SHADOW = $(if ($StaticShadow -or $Stage -in @('v113','v114')) { '1' } else { '0' })
-    VICTORY_V113_HEAP_CLIP = $(if ($HeapClip -or $Stage -in @('v113','v114')) { '1' } else { '0' })
-    VICTORY_V114_DEPTH = $(if ($EarlyDepthPlane -or $Stage -eq 'v114') { '1' } else { '0' })
-    VICTORY_V114_REFLECT = $(if ($HalfReflection -or $Stage -eq 'v114') { '1' } else { '0' })
-    VICTORY_V114_LIGHT = $(if ($CameraLight -or $Stage -eq 'v114') { '1' } else { '0' })
-    VICTORY_V114_TEMPORAL = $(if ($TemporalInputs -or $Stage -eq 'v114') { '1' } else { '0' })
-    VICTORY_V114_LAND = $(if ($IndexedLanding -or $Stage -eq 'v114') { '1' } else { '0' })
+    VICTORY_V11_STRICT_GEOMETRY = $(if ($Stage -in @('geometry','all','v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V11_FINE_OWNERSHIP = $(if ($FineOwnership -or $Stage -in @('all','v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V11_LIGHTING = $(if ($Lighting -or $Stage -in @('all','v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V11_SHADOW_FILTER = $(if ($ShadowFilter -or $Stage -in @('all','v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V113_DEPTH = $(if ($DepthFix -or $Stage -in @('v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V113_REFLECTION = $(if ($ReflectionFix -or $Stage -in @('v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V113_DLSS = $(if ($DlssFix -or $Stage -in @('v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V113_STATIC_SHADOW = $(if ($StaticShadow -or $Stage -in @('v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V113_HEAP_CLIP = $(if ($HeapClip -or $Stage -in @('v113','v114','v115')) { '1' } else { '0' })
+    VICTORY_V114_DEPTH = $(if ($EarlyDepthPlane -or $Stage -in @('v114','v115')) { '1' } else { '0' })
+    VICTORY_V114_REFLECT = $(if ($HalfReflection -or $Stage -in @('v114','v115')) { '1' } else { '0' })
+    VICTORY_V114_LIGHT = $(if ($CameraLight -or $Stage -in @('v114','v115')) { '1' } else { '0' })
+    VICTORY_V114_TEMPORAL = $(if ($TemporalInputs -or $Stage -in @('v114','v115')) { '1' } else { '0' })
+    VICTORY_V114_LAND = $(if ($IndexedLanding -or $Stage -in @('v114','v115')) { '1' } else { '0' })
+    VICTORY_V115_OWNERSHIP = $(if (($OwnershipRetry -or $Stage -eq 'v115') -and 'Ownership' -notin $DisableV115) { '1' } else { '0' })
+    VICTORY_V115_REFRESH = $(if (($RefreshSchedule -or $Stage -eq 'v115') -and 'Refresh' -notin $DisableV115) { '1' } else { '0' })
+    VICTORY_V115_SHADOW = $(if (($ShadowCensus -or $Stage -eq 'v115') -and 'Shadow' -notin $DisableV115) { '1' } else { '0' })
+    VICTORY_V115_REFLECT = $(if (($ReflectionProvenance -or $Stage -eq 'v115') -and 'Reflection' -notin $DisableV115) { '1' } else { '0' })
+    VICTORY_V115_LIGHT = $(if (($LocalEnergy -or $Stage -eq 'v115') -and 'Lighting' -notin $DisableV115) { '1' } else { '0' })
+    VICTORY_V115_TEMPORAL = $(if (($TemporalCensus -or $Stage -eq 'v115') -and 'Temporal' -notin $DisableV115) { '1' } else { '0' })
     VICTORY_V11_REPAIR_UNREADABLE = $(if ($Stage -eq 'repair') { '1' } else { '0' })
 }
 if ($more.VICTORY_V11_FINE_OWNERSHIP -eq '1' -and $more.VICTORY_V11_STRICT_GEOMETRY -ne '1') { throw 'Fine ownership requires strict geometry.' }

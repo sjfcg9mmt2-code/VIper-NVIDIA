@@ -312,6 +312,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: an upscaling, by its type.
     let d = unsafe { desc.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
+    v115_dispatch_census(&d, &created);
     let up = upscale(&d, &created, handle);
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
@@ -340,6 +341,22 @@ fn refused(why: &'static str) {
         seen.push(why);
         tracing::warn!("FidelityFX: the title's own upscaling runs: {why}");
     }
+}
+
+// Diagnose what the native dispatch actually supplied, before GPU translation.
+fn v115_dispatch_census(d: &DispatchUpscale, created: &Created) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_V115_TEMPORAL").is_some_and(|v| v == "1")) { return; }
+    static SEEN: Mutex<Vec<(u32, u32, u32, [u32;2], [u32;2], bool)>> = Mutex::new(Vec::new());
+    let present = d.resources.iter().enumerate().fold(0u32, |bits, (i, r)| bits | (u32::from(!r.resource.is_null()) << i));
+    let key = (present, created.flags, d.flags, d.render_size, d.upscale_size, d.enable_sharpening != 0);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 32 || seen.contains(&key) { return; }
+    seen.push(key);
+    tracing::info!(present_mask = format_args!("{present:#09b}"), create_flags = created.flags, dispatch_flags = d.flags,
+        render = ?d.render_size, output = ?d.upscale_size, sharpening = d.enable_sharpening != 0, sharpness = d.sharpness,
+        resources = ?d.resources.iter().map(|r| (!r.resource.is_null(), r.description[1], r.description[2], r.description[3], r.state)).collect::<Vec<_>>(),
+        "V11.5 temporal native dispatch census: colour/depth/motion/exposure/reactive/transparency/output");
 }
 
 /// The first upscale dispatch, all of it.

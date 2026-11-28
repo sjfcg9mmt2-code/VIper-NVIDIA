@@ -1197,6 +1197,13 @@ pub(crate) fn submitted(id: u64) {
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
     let camera = up.camera;
+    let census = crate::host::v115_enabled("temporal");
+    if census {
+        if !up.resources[EXPOSURE].0.is_null() && camera.flags & plan::FFX_AUTO_EXPOSURE != 0 { crate::host::v115_count(14, 1); }
+        if !up.resources[REACTIVE].0.is_null() && !plan.asked.reactive { crate::host::v115_count(16, 1); }
+        if up.resources[REACTIVE].0.is_null() && up.resources[5].0.is_null() { crate::host::v115_count(17, 1); }
+        if camera.reset { crate::host::v115_count(18, 1); }
+    }
     if up.resources[EXPOSURE].0.is_null() { crate::host::v114_count(8, 1); }
     if camera.flags & plan::FFX_AUTO_EXPOSURE != 0 { crate::host::v114_count(9, 1); }
     if up.resources[REACTIVE].0.is_null() { crate::host::v114_count(10, 1); }
@@ -1233,6 +1240,18 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         };
         if legal != wanted {
             return fail("a texture cannot be in the state DLSS needs");
+        }
+        if census && (i == EXPOSURE || i == REACTIVE) {
+            // SAFETY: a live host texture, prepared above.
+            let desc = unsafe { texture.GetDesc() };
+            let size_ok = if i == EXPOSURE { desc.Width == 1 && desc.Height == 1 }
+                else { desc.Width >= u64::from(camera.render[0]) && desc.Height >= camera.render[1] };
+            if desc.Dimension != windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || desc.DepthOrArraySize != 1 || !size_ok {
+                crate::host::v115_count(15, 1);
+                continue;
+            }
+            crate::host::v115_count(19, 1);
         }
         textures[i] = Some((texture, legal));
     }

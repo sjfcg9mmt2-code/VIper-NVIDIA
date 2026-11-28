@@ -3335,6 +3335,33 @@ fn v114_log(frames: f64) {
     tracing::info!("V11.4 landing per frame: indexed pieces {:.2}, {:.3} ms CPU range planning; enabled={}",c[13],c[14]/1000.0,v114_enabled("land"));
 }
 
+// V11.5 experiments: all off unless explicitly enabled. No safety checks bypassed.
+static V115: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+pub(crate) fn v115_enabled(which: &str) -> bool {
+    static FLAGS: [OnceLock<bool>; 6] = [const { OnceLock::new() }; 6];
+    let (i, key) = match which {
+        "ownership" => (0, "VICTORY_V115_OWNERSHIP"),
+        "refresh" => (1, "VICTORY_V115_REFRESH"),
+        "shadow" => (2, "VICTORY_V115_SHADOW"),
+        "reflect" => (3, "VICTORY_V115_REFLECT"),
+        "light" => (4, "VICTORY_V115_LIGHT"),
+        "temporal" => (5, "VICTORY_V115_TEMPORAL"),
+        _ => return false,
+    };
+    *FLAGS[i].get_or_init(|| std::env::var_os(key).is_some_and(|v| v == "1"))
+}
+pub(crate) fn v115_count(i: usize, n: u64) {
+    V115[i].fetch_add(n, Ordering::Relaxed);
+}
+fn v115_log(frames: f64) {
+    let c = V115.each_ref().map(|x| x.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("V11.5 ownership per frame: cached retry scans {:.2}, {:.3} ms rechecking, {:.3} ms exact waits, {:.2} conflicts remaining; enabled={}", c[0], c[1]/1000.0, c[2]/1000.0, c[3], v115_enabled("ownership"));
+    tracing::info!("V11.5 refresh per frame: chunked batches {:.2}, items {:.2}, claims {:.2}, {:.3} ms batch wall time; enabled={}", c[4], c[5], c[6], c[7]/1000.0, v115_enabled("refresh"));
+    tracing::info!("V11.5 reflection per frame: ambiguous depth candidates {:.2}, rejected {:.2}, depth-flag candidates {:.2}; enabled={}", c[8], c[9], c[10], v115_enabled("reflect"));
+    tracing::info!("V11.5 light per frame: diffuse variant recorded {:.2}, invalid cameras cleared {:.2}, sky/local radiance guard dispatches {:.2}; enabled={}", c[11], c[12], c[13], v115_enabled("light"));
+    tracing::info!("V11.5 temporal per frame: exposure skipped by auto flag {:.2}, optional inputs rejected by size/type {:.2}, reactive disabled by config {:.2}, native masks both absent {:.2}, reset requests {:.2}, supplied optional inputs tagged {:.2}; enabled={}", c[14], c[15], c[16], c[17], c[18], c[19], v115_enabled("temporal"));
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -4031,6 +4058,7 @@ fn late_line(frames: f64) {
     );
     v113_log(frames);
     v114_log(frames);
+    v115_log(frames);
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
@@ -5840,15 +5868,31 @@ impl Host {
         runs: &[&HostList],
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
+        batch: &Batch,
     ) {
         if relay_exact() && card_steps::stage() > 0 {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
                 V113_WAITS[0].fetch_add(1, Ordering::Relaxed);
+                let exact_started = std::time::Instant::now();
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
+                if v115_enabled("ownership") {
+                    v115_count(2, exact_started.elapsed().as_micros() as u64);
+                }
                 crate::watch::ask_once(ranges);
-                stale = stale_under_flights(runs);
+                // Reuse only the immutable refresh hulls from this submission.
+                // Pending writes and journal state are still sampled afresh.
+                stale = if v115_enabled("ownership") {
+                    let scan_started = std::time::Instant::now();
+                    let result = batch.stale_under_flights();
+                    v115_count(0, 1);
+                    v115_count(1, scan_started.elapsed().as_micros() as u64);
+                    v115_count(3, result.len() as u64);
+                    result
+                } else {
+                    stale_under_flights(runs)
+                };
                 if stale.is_empty() {
                     V113_WAITS[1].fetch_add(1, Ordering::Relaxed);
                     return;
@@ -6030,7 +6074,7 @@ impl Host {
             let stale = if behind { batch.stale_under_flights() } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
+                self.settle_stale(&mut submitted, runs, stale, &batch.ranges, &batch);
                 settled += settling.elapsed();
             }
         } else if behind && !stale_under_flights(runs).is_empty() {

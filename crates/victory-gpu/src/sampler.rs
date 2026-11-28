@@ -25,13 +25,31 @@ fn v113_static() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V113_STATIC_SHADOW").is_some_and(|v| v == "1"))
 }
+// Lifetime census: sampler creation may finish before the first gameplay sample.
+static V115_CENSUS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+fn v115_class(filter: u32) -> usize {
+    if filter & 0x180 != 0x80 { 0 }
+    else if filter & 0x40 != 0 { 4 }
+    else { match filter & 0x14 { 0 => 1, 0x14 => 3, _ => 2 } }
+}
+fn v115_note(filter: u32, immediate: bool) {
+    if crate::host::v115_enabled("shadow") {
+        let slot = v115_class(filter) + if immediate { 5 } else { 0 };
+        V115_CENSUS[slot].fetch_add(1, Ordering::Relaxed);
+    }
+}
 pub(crate) fn static_filter(filter: u32) -> u32 {
+    v115_note(filter, true);
     let (after, eligible) = comparison_filter(filter, v113_static());
     if eligible { STATIC_COMPARE.fetch_add(1, Ordering::Relaxed); }
     if after != filter { STATIC_PROMOTED.fetch_add(1, Ordering::Relaxed); }
     after
 }
 pub(crate) fn v11_log(frames: f64) {
+    if crate::host::v115_enabled("shadow") {
+        let c = V115_CENSUS.each_ref().map(|x| x.load(Ordering::Relaxed));
+        tracing::info!("V11.5 shadow lifetime: dynamic plain/point/mixed/linear/aniso {}/{}/{}/{}/{}; static {}/{}/{}/{}/{}; dynamic nonzero depth-filter field {}; enabled=true", c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7],c[8],c[9],c[10]);
+    }
     tracing::info!("V11.3 static shadow samplers per frame: {:.2} point comparison, {:.2} promoted; enabled={}",
         STATIC_COMPARE.swap(0, Ordering::Relaxed) as f64 / frames,
         STATIC_PROMOTED.swap(0, Ordering::Relaxed) as f64 / frames, v113_static());
@@ -155,6 +173,10 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     }
     .host();
     let before = desc.Filter.0 as u32;
+    v115_note(before, false);
+    if crate::host::v115_enabled("shadow") && words[4] != 0 {
+        V115_CENSUS[10].fetch_add(1, Ordering::Relaxed);
+    }
     let (after, eligible) = comparison_filter(before, v11_shadow_filter());
     if eligible { COMPARE_POINT.fetch_add(1, Ordering::Relaxed); }
     if after != before {
@@ -168,6 +190,12 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 mod tests {
     use super::*;
 
+    #[test]
+    fn v115_census_distinguishes_comparison_modes() {
+        for (filter, class) in [(0x00,0),(0x55,0),(0x100,0),(0x180,0),(0x80,1),(0x81,1),(0x84,2),(0x90,2),(0x95,3),(0xd5,4)] {
+            assert_eq!(v115_class(filter), class);
+        }
+    }
     #[test]
     fn v11_filter_only_changes_point_comparison() {
         for f in 0..512 {

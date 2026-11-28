@@ -3984,6 +3984,24 @@ impl State {
             if of.Format.0 == 26 && d.Format.0 == 41
                 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && (d.Width, d.Height) == (of.Width, of.Height) {
+                if crate::host::v115_enabled("reflect") {
+                    crate::host::v115_count(8, 1);
+                    let depth_flag = (d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
+                    static NOTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                    NOTED.get_or_init(|| {
+                        tracing::info!(program = %p.name, slot = 1, offset = 96, width = d.Width,
+                            height = d.Height, format = d.Format.0, flags = d.Flags.0, depth_flag,
+                            "V11.5 reflection candidate: format and size alone do not establish depth provenance");
+                    });
+                    // A same-size R32_FLOAT image is ambiguous: don't write
+                    // estimated reflections over the title's result without
+                    // affirmative depth-resource evidence.
+                    if !depth_flag {
+                        crate::host::v115_count(9, 1);
+                        return None;
+                    }
+                    crate::host::v115_count(10, 1);
+                }
                 crate::host::v114_count(4, 1);
                 Some((d, h))
             } else { None }

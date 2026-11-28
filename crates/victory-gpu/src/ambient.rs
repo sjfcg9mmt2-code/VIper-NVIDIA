@@ -201,6 +201,9 @@ pub(crate) fn v114_camera(camera: crate::streamline::plan::Camera) {
     if c.depth_inverted() && c.near.is_finite() && c.near > 0.0
         && c.fov_y.is_finite() && c.fov_y > 0.0 && c.fov_y < std::f32::consts::PI {
         *V114_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+    } else if crate::host::v115_enabled("light") {
+        *V114_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::host::v115_count(12, 1);
     }
 }
 fn v114_projection(size: [u32; 2], half: bool) -> [f32; 2] {
@@ -481,6 +484,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
+#ifdef V115_LOCAL_ENERGY
+    // Invalid or sky depth cannot support a surface lighting estimate.
+    float raw = depth.Load(int3(p, 0));
+    if (isnan(raw) || isinf(raw) || raw <= 0.0 || raw > 1.0 || c.z >= 999.0) return;
+#endif
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -536,9 +544,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // dark surface, while preserving the local directional estimate.
     float3 global = cells[CELLS].rgb;
     global *= min(1.0, 2.0 * dot(all, LUMA) / max(dot(global, LUMA), 1e-6));
+#ifdef V115_LOCAL_ENERGY
+    // Do not inject a frame-wide average into enclosed surfaces.
+    found = found * level * open;
+#else
     found = lerp(found, global, 0.2) * level * open;
+#endif
 #else
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+#endif
+#ifdef V115_LOCAL_ENERGY
+    if (any(isnan(found)) || any(isinf(found))) return;
+    found = max(found, 0.0);
 #endif
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
@@ -555,7 +572,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
+#ifdef V115_LOCAL_ENERGY
+    // Per-channel max invents a third light and can raise its luminance
+    // above both inputs. Select one complete estimate instead.
+    float3 now = dot(was, LUMA) >= dot(found, LUMA) ? was : found;
+#else
     float3 now = max(was, found);
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -601,7 +624,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         let variant = if v11_lighting() { "#define V11_LOCAL_TRANSPORT 1\n" } else { "" };
         let local = if crate::host::v114_enabled("light") { "#define V114_AIR_LOCAL 1\n" } else { "" };
         let half = if crate::host::v114_enabled("reflect") { "#define V114_HALF_REFLECTION 1\n" } else { "" };
-        let code = crate::host::compile(&format!("{variant}{local}{half}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let light = if crate::host::v115_enabled("light") { "#define V115_LOCAL_ENERGY 1\n" } else { "" };
+        let code = crate::host::compile(&format!("{variant}{local}{half}{light}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -841,6 +865,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, 20, 45, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if crate::host::v115_enabled("light") {
+                    crate::host::v115_count(11, 1);
+                    crate::host::v115_count(13, 1);
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse

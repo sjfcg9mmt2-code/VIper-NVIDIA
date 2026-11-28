@@ -1711,7 +1711,19 @@ pub(crate) fn wide_refresh_each(n: usize, work: impl Fn(usize) + Send + Sync + '
         std::env::var("VICTORY_REFRESH_CHUNK").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 32)
     });
-    wide_refresh_each_with(n, if n >= 512 { chunk } else { 1 }, work);
+    if crate::host::v115_enabled("refresh") && n >= 512 {
+        // Chunk claims only; leave every dirty check and refresh in place.
+        // Keep large batches balanced rather than choosing huge static chunks.
+        let selected = if n >= 2048 { 4 } else { 2 };
+        let began = std::time::Instant::now();
+        crate::host::v115_count(4, 1);
+        crate::host::v115_count(5, n as u64);
+        crate::host::v115_count(6, n.div_ceil(selected) as u64);
+        wide_refresh_each_with(n, selected, work);
+        crate::host::v115_count(7, began.elapsed().as_micros() as u64);
+    } else {
+        wide_refresh_each_with(n, if n >= 512 { chunk } else { 1 }, work);
+    }
 }
 
 fn wide_refresh_each_with(n: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
@@ -1731,7 +1743,7 @@ fn wide_refresh_each_with(n: usize, chunk: usize, work: impl Fn(usize) + Send + 
 #[test]
 fn chunked_refresh_visits_every_index_once() {
     for n in [0usize, 1, 7, 8, 9, 511, 512, 513, 9416] {
-        for chunk in [1usize, 4, 8, 16, 32] {
+        for chunk in [1usize, 2, 4, 8, 16, 32] {
             let counts = Arc::new((0..n).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect::<Vec<_>>());
             let out = counts.clone();
             wide_refresh_each_with(n, chunk, move |i| {
