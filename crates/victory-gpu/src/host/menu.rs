@@ -103,7 +103,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "OFF (NO DARK BLOCKS)"), ("1", "ON (GREEN, DARK BLOCKS)")], live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_WC_NO_BACK", label: "SKIP BIG COPY-BACKS", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_WC_NO_BACK", label: "CPU BUFFER READBACK", values: &[("0", "ON (RECOMMENDED)"), ("1", "OFF (MAY BREAK FACES)")], live: false },
     Item { var: "VICTORY_SOFT_VIEWS", label: "SOFT VIEWS (NO CUT FREEZES)", values: &[("copies", "ON"), ("", "OFF")], live: false },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_UNSET, live: false },
     Item { var: "VICTORY_RELAY", label: "RELAY (SPEED, TRIANGLES)", values: STAGES, live: false },
@@ -216,6 +216,8 @@ fn fps_line() -> Option<String> {
 /// The index of `value` among the item's values (an unknown value: shown as
 /// itself, at the end).
 fn index_of(item: &Item, value: &str) -> Option<usize> {
+    // An unset legacy readback setting is equivalent to explicit 0.
+    let value = if item.var == "VICTORY_WC_NO_BACK" && value.is_empty() { "0" } else { value };
     item.values.iter().position(|(v, _)| *v == value)
 }
 
@@ -729,6 +731,24 @@ mod tests {
         assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
         assert!(ABOUT_MFG.iter().all(|l| l.len() <= COLUMNS as usize));
         assert_eq!(ITEMS.iter().filter(|i| i.var == MFG).count(), 1);
+    }
+
+    #[test]
+    fn cpu_readback_toggle_uses_explicit_inverted_values() {
+        let i = ITEMS.iter().position(|i| i.var == "VICTORY_WC_NO_BACK").unwrap();
+        let item = &ITEMS[i];
+        assert!(!item.live);
+        assert_eq!(item.values[0].0, "0");
+        assert_eq!(item.values[1].0, "1");
+        assert_eq!(shown_value(item, ""), "ON (RECOMMENDED)");
+        assert_eq!(shown_value(item, "0"), "ON (RECOMMENDED)");
+        assert_eq!(shown_value(item, "1"), "OFF (MAY BREAK FACES)");
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: i, note: String::new(), changed: false, painted: None, buffers: None, failed: false };
+        menu.started = menu.values.clone();
+        menu.change(i, 1);
+        assert_eq!(menu.values[i], "1");
+        menu.change(i, 1);
+        assert_eq!(menu.values[i], "0");
     }
 
     #[test]
