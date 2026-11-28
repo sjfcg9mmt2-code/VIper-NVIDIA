@@ -426,14 +426,17 @@ impl Drop for SyncedHeaps {
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
 static V113_SKIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
 fn v113_heap_clip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V113_HEAP_CLIP").is_some_and(|v| v == "1"))
 }
+#[cfg(windows)]
 pub(crate) fn v113_log(frames: f64) {
     tracing::info!("V11.3 heap scan per frame: {:.3} MiB outside host capacity skipped; enabled={}",
         V113_SKIP.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames / 1048576.0, v113_heap_clip());
 }
+#[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
