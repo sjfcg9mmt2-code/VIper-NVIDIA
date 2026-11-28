@@ -1711,7 +1711,16 @@ pub(crate) fn wide_refresh_each(n: usize, work: impl Fn(usize) + Send + Sync + '
         std::env::var("VICTORY_REFRESH_CHUNK").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 32)
     });
-    if crate::host::v115_enabled("refresh") && n >= 512 {
+    if crate::host::v118_enabled("refresh") && n >= 256 {
+        // Most entries in large batches are known-clean checks. Coarser
+        // claims amortize worker scheduling without omitting any job.
+        let selected = if n >= 2048 { 16 } else if n >= 1024 { 8 } else { 4 };
+        let began = std::time::Instant::now();
+        crate::host::v118_count(9, n as u64);
+        crate::host::v118_count(10, n.div_ceil(selected) as u64);
+        wide_refresh_each_with(n, selected, work);
+        crate::host::v118_count(11, began.elapsed().as_micros() as u64);
+    } else if crate::host::v115_enabled("refresh") && n >= 512 {
         // Chunk claims only; leave every dirty check and refresh in place.
         // Keep large batches balanced rather than choosing huge static chunks.
         let selected = if n >= 2048 { 4 } else { 2 };

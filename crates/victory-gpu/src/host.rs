@@ -3415,6 +3415,30 @@ fn v117_log(frames: f64) {
     tracing::info!("V11.7 present per frame: composed scenes {:.2}, noncomposed scenes {:.2}",c[10],c[11]);
 }
 
+// V11.8: independently reversible spatial reconstruction and CPU throughput.
+static V118: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) fn v118_enabled(which: &str) -> bool {
+    static FLAGS: [OnceLock<bool>; 5] = [const { OnceLock::new() }; 5];
+    let (i,key) = match which {
+        "aggregate" => (0,"VICTORY_V118_AGGREGATE"),
+        "spatial" => (1,"VICTORY_V118_SPATIAL"),
+        "depth" => (2,"VICTORY_V118_DEPTH"),
+        "relay" => (3,"VICTORY_V118_RELAY"),
+        "refresh" => (4,"VICTORY_V118_REFRESH"),
+        _ => return false,
+    };
+    *FLAGS[i].get_or_init(|| std::env::var_os(key).is_some_and(|v| v == "1"))
+}
+pub(crate) fn v118_count(i: usize, n: u64) { V118[i].fetch_add(n, Ordering::Relaxed); }
+fn v118_log(frames: f64) {
+    let c = V118.each_ref().map(|x| x.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("V11.8 aggregate per frame: prepasses {:.2}, adaptive gathers {:.2}; enabled={}",c[0],c[1],v118_enabled("aggregate"));
+    tracing::info!("V11.8 spatial per frame: interpolated air {:.2}, interpolated reflections {:.2}; enabled={}",c[2],c[3],v118_enabled("spatial"));
+    tracing::info!("V11.8 depth per frame: finite projection passes {:.2}, infinite or fallback passes {:.2}; enabled={}",c[4],c[5],v118_enabled("depth"));
+    tracing::info!("V11.8 relay per frame: indexed declarations {:.2}, unique copies {:.2}, planning ms {:.3}; enabled={}",c[6],c[7],c[8]/1000.0,v118_enabled("relay"));
+    tracing::info!("V11.8 refresh per frame: grouped items {:.2}, claims {:.2}, batch wall ms {:.3}; enabled={}",c[9],c[10],c[11]/1000.0,v118_enabled("refresh"));
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -4114,6 +4138,7 @@ fn late_line(frames: f64) {
     v115_log(frames);
     v116_log(frames);
     v117_log(frames);
+    v118_log(frames);
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
@@ -5345,11 +5370,35 @@ impl Host {
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => all.extend_from_slice(ranges),
-                            None => back.push((shadow.clone(), ranges.clone())),
+                if v118_enabled("relay") {
+                    // Preserve first-seen copy order and exact range order.
+                    // Only replace the quadratic lookup, not the landing,
+                    // merge, copy-back or fence semantics.
+                    let began = std::time::Instant::now();
+                    let mut positions = std::collections::HashMap::<usize,usize>::new();
+                    let mut declarations = 0;
+                    for flight in &flights {
+                        for (shadow,ranges) in flight.back.iter().filter(|(shadow,_)| !shadow.carded()) {
+                            declarations += 1;
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            let at = *positions.entry(key).or_insert_with(|| {
+                                let at = back.len();
+                                back.push((shadow.clone(),Vec::new()));
+                                at
+                            });
+                            back[at].1.extend_from_slice(ranges);
+                        }
+                    }
+                    v118_count(6,declarations);
+                    v118_count(7,back.len() as u64);
+                    v118_count(8,began.elapsed().as_micros() as u64);
+                } else {
+                    for flight in &flights {
+                        for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
+                            match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                                Some((_, all)) => all.extend_from_slice(ranges),
+                                None => back.push((shadow.clone(), ranges.clone())),
+                            }
                         }
                     }
                 }
