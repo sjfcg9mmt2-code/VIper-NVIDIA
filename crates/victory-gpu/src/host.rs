@@ -3260,6 +3260,12 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 // and those requiring a settle before a title refresh can proceed.
 // Count only overlapping ranges with a real stale/unknown dependency.
 static OWNERSHIP_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static FINE_OWNERSHIP_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn fine_ownership() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
+}
 
 fn strict_geometry() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -3277,6 +3283,20 @@ fn stale_of(
         // overlapping CPU/GPU reference while that flight owns it. Only
         // conflicting or unknown writes wait; known-clean reads retain
         // the original fast path.
+        if fine_ownership() {
+            let mut exact = Vec::new();
+            for (shadow, from, to) in spans {
+                let ranges = shadow.stale_write_ranges(from, to - from);
+                if ranges.is_empty() { continue; }
+                FINE_OWNERSHIP_STATS[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+                FINE_OWNERSHIP_STATS[1].fetch_add(ranges.iter().map(|(a, e)| (e - a) as u64).sum(), Ordering::Relaxed);
+                FINE_OWNERSHIP_STATS[2].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                OWNERSHIP_STATS[1].fetch_add(1, Ordering::Relaxed);
+                OWNERSHIP_STATS[2].fetch_add((to - from) as u64, Ordering::Relaxed);
+                exact.extend(ranges.into_iter().map(|(a, e)| (shadow.clone(), a, e)));
+            }
+            return exact;
+        }
         spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
         OWNERSHIP_STATS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         OWNERSHIP_STATS[2].fetch_add(spans.iter().map(|(_, from, to)| (*to - *from) as u64).sum(), Ordering::Relaxed);
@@ -3931,6 +3951,13 @@ fn late_line(frames: f64) {
         "V11 ownership per frame: {:.1} candidate spans, {:.1} strict conflicts ({:.3} MiB), {:.1} merge fallbacks, {:.1} unreadable pages; strict={}",
         own[0], own[1], own[2]/(1 << 20) as f64, own[3], unreadable, strict_geometry()
     );
+    let fine = std::array::from_fn::<_, 3, _>(|i| FINE_OWNERSHIP_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "V11 fine ownership per frame: {:.2} MiB candidate hulls, {:.2} MiB exact conflict ranges, {:.1} ranges; enabled={}",
+        fine[0]/1048576.0, fine[1]/1048576.0, fine[2], fine_ownership()
+    );
+    crate::ambient::v11_log(frames);
+    crate::sampler::v11_log(frames);
     crate::land::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();

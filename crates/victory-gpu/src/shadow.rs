@@ -3765,6 +3765,34 @@ impl Shadow {
         })
     }
 
+    /// Exact pending intersections containing stale pages. Unknown journal
+    /// answers retain the complete intersection, never assume clean.
+    pub(crate) fn stale_write_ranges(&self, address: usize, len: usize) -> Vec<(usize, usize)> {
+        let start = self.start as usize;
+        let end = (self.start + self.len) as usize;
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to { return Vec::new(); }
+        let busy: Vec<_> = self.pending.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().filter(|&&(a, e)| a < to && e > from)
+            .map(|&(a, e)| (a.max(from), e.min(to))).collect();
+        if busy.is_empty() { return busy; }
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED { return joined(busy); }
+        let base = start / PAGE;
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conflicts = Vec::new();
+        for (a, e) in busy {
+            match crate::watch::asked(a, e) {
+                Some((_, written)) => {
+                    for page in stale_pages_in(base, &copied, a, e, &written) {
+                        conflicts.push(((page * PAGE).max(a), ((page + 1) * PAGE).min(e)));
+                    }
+                }
+                None => conflicts.push((a, e)),
+            }
+        }
+        joined(conflicts)
+    }
+
     /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
     /// title changed into the copy, in the ranges shaders may be writing,
     /// and only those bytes, so that what the shaders write beside them

@@ -1,7 +1,10 @@
 # V11 controlled experiments. Compare the same scene, same camera and same duration.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('baseline','retire','geometry','repair')][string]$Stage = 'baseline'
+    [ValidateSet('baseline','retire','geometry','repair','all')][string]$Stage = 'geometry',
+    [switch]$FineOwnership,
+    [switch]$Lighting,
+    [switch]$ShadowFilter
 )
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw 'Title executable not found.' }
@@ -25,9 +28,13 @@ $more = @{
     VICTORY_REFRESH_CHUNK = '1'
     VICTORY_BVH_BUILDER = '0'
     VICTORY_V11_ASYNC_RETIRE = $(if ($Stage -eq 'retire') { '1' } else { '0' })
-    VICTORY_V11_STRICT_GEOMETRY = $(if ($Stage -eq 'geometry') { '1' } else { '0' })
+    VICTORY_V11_STRICT_GEOMETRY = $(if ($Stage -in @('geometry','all')) { '1' } else { '0' })
+    VICTORY_V11_FINE_OWNERSHIP = $(if ($FineOwnership -or $Stage -eq 'all') { '1' } else { '0' })
+    VICTORY_V11_LIGHTING = $(if ($Lighting -or $Stage -eq 'all') { '1' } else { '0' })
+    VICTORY_V11_SHADOW_FILTER = $(if ($ShadowFilter -or $Stage -eq 'all') { '1' } else { '0' })
     VICTORY_V11_REPAIR_UNREADABLE = $(if ($Stage -eq 'repair') { '1' } else { '0' })
 }
-Write-Host "V11 experiment: $Stage; DLSS Quality; no frame generation; CPU readback enabled"
+if ($more.VICTORY_V11_FINE_OWNERSHIP -eq '1' -and $more.VICTORY_V11_STRICT_GEOMETRY -ne '1') { throw 'Fine ownership requires strict geometry.' }
+Write-Host "V11 experiment: $Stage; fine ownership=$($more.VICTORY_V11_FINE_OWNERSHIP); lighting=$($more.VICTORY_V11_LIGHTING); shadow=$($more.VICTORY_V11_SHADOW_FILTER); DLSS Quality; no frame generation; CPU readback enabled"
 # Keep all other settings identical, including the mapped-memory budget.
 & "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build release -SeriesS -Dlss quality -NoFrameGenReady -Fps 1000 -IgnoreSavedSettings -More $more

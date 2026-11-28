@@ -4,6 +4,26 @@
 //! translation.)
 
 use windows::Win32::Graphics::Direct3D12::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+static COMPARE_POINT: AtomicU64 = AtomicU64::new(0);
+static COMPARE_FILTERED: AtomicU64 = AtomicU64::new(0);
+
+fn v11_shadow_filter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V11_SHADOW_FILTER").is_some_and(|v| v == "1"))
+}
+
+fn comparison_filter(filter: u32, enabled: bool) -> (u32, bool) {
+    // Point min/mag comparison sampling only; retain the mip bit.
+    let eligible = filter == 0x80 || filter == 0x81;
+    (if eligible && enabled { filter | 0x14 } else { filter }, eligible)
+}
+
+pub(crate) fn v11_log(frames: f64) {
+    tracing::info!("V11 shadow samplers per frame: {:.2} point comparison descriptions, {:.2} promoted to linear PCF; enabled={}",
+        COMPARE_POINT.swap(0, Ordering::Relaxed) as f64 / frames,
+        COMPARE_FILTERED.swap(0, Ordering::Relaxed) as f64 / frames, v11_shadow_filter());
+}
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,7 +125,7 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
-    Fields {
+    let mut desc = Fields {
         mag: words[1],
         min: words[2],
         mip: words[3],
@@ -118,12 +138,29 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host();
+    let before = desc.Filter.0 as u32;
+    let (after, eligible) = comparison_filter(before, v11_shadow_filter());
+    if eligible { COMPARE_POINT.fetch_add(1, Ordering::Relaxed); }
+    if after != before {
+        COMPARE_FILTERED.fetch_add(1, Ordering::Relaxed);
+        desc.Filter = D3D12_FILTER(after as i32);
+    }
+    desc
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v11_filter_only_changes_point_comparison() {
+        for f in 0..512 {
+            assert_eq!(comparison_filter(f, false).0, f);
+            let expected = if f == 0x80 || f == 0x81 { f | 0x14 } else { f };
+            assert_eq!(comparison_filter(f, true).0, expected);
+        }
+    }
 
     #[test]
     fn console_descriptions_decode() {

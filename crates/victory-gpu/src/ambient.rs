@@ -183,6 +183,18 @@ fn once() -> bool {
 
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+fn v11_lighting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V11_LIGHTING").is_some_and(|v| v == "1"))
+}
+
+static V11_ROLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) fn v11_log(frames: f64) {
+    let c = std::array::from_fn::<_, 4, _>(|i| V11_ROLES[i].swap(0, AtomicOrdering::Relaxed) as f64 / frames);
+    tracing::info!("V11 lighting per frame: {:.2} radiance, {:.2} diffuse, {:.2} air, {:.2} reflection passes; local transport={}",
+        c[0], c[1], c[2], c[3], v11_lighting());
+}
+
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -292,6 +304,14 @@ void gather(uint3 at : SV_DispatchThreadID) {
         float3 d = c.xyz - p;
         float dd = dot(d, d);
         float w = c.w / (dd + r2);
+#ifdef V11_LOCAL_TRANSPORT
+        // The projected-area weighting alone over-represents far windows
+        // and sky. Attenuate transport across depth discontinuities.
+        float dz = abs(c.z - p.z);
+        float reach = max(1.0, 0.35 * p.z);
+        float relative = dz / reach;
+        w /= 1.0 + relative * relative;
+#endif
         float3 dir = d / sqrt(dd + 0.25 * r2);
         whole += w;
         toward += w * dir;
@@ -327,6 +347,14 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+#ifdef V11_LOCAL_TRANSPORT
+    float local = max(dot(seen_there, LUMA), 0.0);
+    // Near the camera, do not use a bright remote window's room average
+    // as the sole bound on the local air. Leave distant air less restricted.
+    cap = min(cap, air * lerp(local, max(local, cap / max(air, 1e-6)), far));
+    if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0.0; return; }
+    cap = max(cap, 0.0);
+#endif
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -378,7 +406,13 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
+#ifdef V11_LOCAL_TRANSPORT
+    float3 global = cells[CELLS].rgb;
+    global *= min(1.0, 2.0 * dot(all, LUMA) / max(dot(global, LUMA), 1e-6));
+    found = lerp(found, global, 0.2) * level;
+#else
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+#endif
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -459,7 +493,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
+#ifdef V11_LOCAL_TRANSPORT
+    // Prevent the global mean from injecting outdoor radiance into every
+    // dark surface, while preserving the local directional estimate.
+    float3 global = cells[CELLS].rgb;
+    global *= min(1.0, 2.0 * dot(all, LUMA) / max(dot(global, LUMA), 1e-6));
+    found = lerp(found, global, 0.2) * level * open;
+#else
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+#endif
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -518,7 +560,8 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let variant = if v11_lighting() { "#define V11_LOCAL_TRANSPORT 1\n" } else { "" };
+        let code = crate::host::compile(&format!("{variant}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -765,6 +808,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         }
     }
+    let role_index = match role { Role::Radiance => 0, Role::Resolve => 1, Role::Air => 2, Role::Miss => 3 };
+    V11_ROLES[role_index].fetch_add(1, AtomicOrdering::Relaxed);
     true
 }
 
