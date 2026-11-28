@@ -4917,8 +4917,18 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                // Combine only physically adjacent source AND destination
+                // intervals of the same live resource. Keep the piece
+                // metadata, hashes, validation, order and fences unchanged.
+                let copies = check.as_ref().map_or(&pieces, |c| &c.copies);
+                for run in copies.chunk_by(|a, b| {
+                    std::sync::Arc::ptr_eq(&a.0, &b.0)
+                        && a.2 == b.1
+                        && a.3.checked_add((a.2 - a.1) as u64) == Some(b.3)
+                }) {
+                    let (shadow, lo, _, at) = &run[0];
+                    let hi = run[run.len() - 1].2;
+                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
