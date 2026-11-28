@@ -3525,6 +3525,39 @@ fn v120_log(frames: f64) {
     tracing::info!("V12 GPU timing (completed sampled passes): radiance n={} mean {:.3} ms, resolve n={} mean {:.3} ms, air n={} mean {:.3} ms, reflection n={} mean {:.3} ms; allocation/map failures={}, unsupported queue samples={}; enabled={}",a[12],mean(12),a[14],mean(14),a[16],mean(16),a[18],mean(18),a[20],a[21],v120_enabled("timing"));
 }
 
+// V12.1 independent runtime measurements. Translator counters are counts
+// of emitted sites (not the number of executed shader invocations).
+static V121: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+pub(crate) fn v121_enabled(which:&str)->bool {
+    static FLAGS:[OnceLock<bool>;4]=[const{OnceLock::new()};4];
+    let (i,key)=match which {
+        "rt"=>(0,"VICTORY_V121_RT"),
+        "texture"=>(1,"VICTORY_V121_TEXTURE"),
+        "writes"=>(2,"VICTORY_V121_WRITES"),
+        "temporal"=>(3,"VICTORY_V121_TEMPORAL"),
+        _=>return false,
+    };
+    *FLAGS[i].get_or_init(||std::env::var_os(key).is_some_and(|v|v=="1"))
+}
+pub(crate) fn v121_count(i:usize,n:u64){V121[i].fetch_add(n,Ordering::Relaxed);}
+fn v121_log(frames:f64) {
+    let a=V121.each_ref().map(|v|v.swap(0,Ordering::Relaxed) as f64/frames.max(1.0));
+    let sh=victory_shader::emit::v121_translation_counts();
+    tracing::info!("V12.1 compute gradients (new translation sites): flattened groups {}, plain samples {}, bias samples {}, unsupported samples retaining old LOD {}; enabled={}",
+        sh[0],sh[1],sh[6],sh[2],std::env::var_os("VICTORY_V121_GRADIENTS").is_some_and(|v|v=="1"));
+    tracing::info!("V12.1 quad and invalid-value translation: guarded bpermutes {}, NaN-guarded float colour exports {}, image stores left unchanged {}; quad={}, nan={}",
+        sh[3],sh[4],sh[5],std::env::var_os("VICTORY_V121_QUADS").is_some_and(|v|v=="1"),std::env::var_os("VICTORY_V121_FINITE").is_some_and(|v|v=="1"));
+    tracing::info!("V12.1 compiler: optimisation pass mask {}, counts are emitted sites rather than GPU executions",victory_shader::emit::shader_opt());
+    tracing::info!("V12.1 RT per frame: readiness checks {:.2}, missing pipeline checks {:.2}, quarantined/rest frames {:.2}, recorded builder dispatches {:.2}, gated builder dispatches {:.2}, bounded retries {:.2}; recovery={}",
+        a[0],a[1],a[2],a[3],a[4],a[5],v121_enabled("rt"));
+    tracing::info!("V12.1 texture per frame: array full-mip staging {:.2}, direct-view retries {:.2}, full staging MiB {:.3}; enabled={}",
+        a[6],a[7],a[8]/1048576.0,v121_enabled("texture"));
+    tracing::info!("V12.1 write classification per frame: proven read-only by-address stages {:.2}, potential write stages {:.2}, redundant declarations removed {:.2}, builder read-only back declarations avoided {:.2}; enabled={}",
+        a[9],a[10],a[11],a[12],v121_enabled("writes"));
+    tracing::info!("V12.1 temporal per frame: native fallback for bad camera {:.2}, native fallback for incompatible required views {:.2}, forced history resets {:.2}, recorded evaluations {:.2}, failed evaluations {:.2}; enabled={}",
+        a[13],a[14],a[15],a[16],a[17],v121_enabled("temporal"));
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -4227,6 +4260,7 @@ fn late_line(frames: f64) {
     v118_log(frames);
     v119_log(frames);
     v120_log(frames);
+    v121_log(frames);
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);

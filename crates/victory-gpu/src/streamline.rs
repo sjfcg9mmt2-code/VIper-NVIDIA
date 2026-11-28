@@ -1085,6 +1085,20 @@ pub fn forwarded() {
 /// thread (the title's own runs if not): host textures, in states they can
 /// be in.
 fn validate(up: &Upscale) -> Result<(), &'static str> {
+    let temporal=crate::host::v121_enabled("temporal");
+    if temporal {
+        let camera=up.camera.planes_in_order();
+        // Reject impossible inputs while the native upscaler can still run
+        // on the title's thread. Do not silently invent motion vectors.
+        if !camera.near.is_finite() || camera.near<=0.0
+            || !(camera.far>camera.near)
+            || !camera.fov_y.is_finite() || !(0.0..std::f32::consts::PI).contains(&camera.fov_y)
+            || camera.jitter.iter().any(|v|!v.is_finite())
+            || camera.motion_scale.iter().any(|v|!v.is_finite() || *v==0.0) {
+            crate::host::v121_count(13,1);
+            return Err("V12.1 invalid temporal camera; keep native FidelityFX");
+        }
+    }
     for (i, &(resource, state)) in up.resources.iter().enumerate() {
         if resource.is_null() || i == 5 {
             continue;
@@ -1095,6 +1109,16 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
         let Some(copy) = crate::resource::host_copy(resource) else {
             return Err("a texture of the upscaling has no host copy (a buffer?)");
         };
+        if temporal && matches!(i,COLOUR|DEPTH|MOTION|OUTPUT) {
+            let required=if i==OUTPUT {up.camera.output} else if i==MOTION {up.camera.motion_size()} else {up.camera.render};
+            let d=unsafe{copy.texture.GetDesc()};
+            if d.Dimension!=windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || d.DepthOrArraySize!=1 || d.SampleDesc.Count!=1
+                || d.Width<u64::from(required[0]) || d.Height<required[1] {
+                crate::host::v121_count(14,1);
+                return Err("V12.1 incompatible temporal input extent; keep native FidelityFX");
+            }
+        }
         let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
         if crate::host::legal_state(&copy.texture, wanted) != wanted {
             return Err(if i == OUTPUT {
@@ -1373,9 +1397,16 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
-    calls.last = Some((mode, camera.render, output));
+    let temporal=crate::host::v121_enabled("temporal");
+    // Only a successful evaluation becomes the new history baseline.
+    // Failure before evaluation must force a reset on the next attempt.
+    calls.last = if temporal {None}else{Some((mode,camera.render,output))};
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let ordered = if crate::host::v113_dlss() { camera.planes_in_order() } else { *camera };
+    let mut ordered = if crate::host::v113_dlss() { camera.planes_in_order() } else { *camera };
+    if temporal && changed && !ordered.reset {
+        ordered.reset=true;
+        crate::host::v121_count(15,1);
+    }
     let constants = ordered.constants(plan.asked.jitter, plan.asked.mvec);
     crate::host::v113_dlss_note(camera.near > camera.far && camera.far > 0.0,
         ordered.near != camera.near, constants.jitter_offset == [0.0, 0.0],
@@ -1409,7 +1440,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
     if code != 0 {
+        if temporal {crate::host::v121_count(17,1);}
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
+    }
+    if temporal {
+        calls.last=Some((mode,camera.render,output));
+        crate::host::v121_count(16,1);
     }
     if let Some(began) = began {
         spent(T_UPSCALE, began);

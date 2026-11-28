@@ -828,8 +828,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // still holds the level's bytes.
     if staging.on_demand {
         let since = staging.waiting.load(Relaxed);
-        if since != 0 && crate::host::long_ago(since, 1000, 2) {
+        let retry=if crate::host::v121_enabled("texture") && picking.is_none(){200}else{1000};
+        if since != 0 && crate::host::long_ago(since, retry, 2) {
             if crate::resource::room_lately() {
+                if retry==200 {crate::host::v121_count(7,1);}
                 staging.waiting.store(0, Relaxed);
                 staging.dirty.store(true, Relaxed);
                 crate::tiles::STATS[10].fetch_add(1, Relaxed);
@@ -2148,6 +2150,16 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
     let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    // D3D12 subresource order is all mips of slice 0, then all mips
+    // of slice 1. A tail of each slice is not one contiguous subresource
+    // range. The existing staging/copy code uses one contiguous range,
+    // so for arrays/cubes use the entire host chain, not a partial tail.
+    // Keep volume texture and single-slice behaviour unchanged.
+    let full_array=crate::host::v121_enabled("texture")
+        && d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        && d.DepthOrArraySize>1 && first>level0;
+    let first=if full_array {level0}else{first};
+    if full_array {crate::host::v121_count(6,1);}
     let read = layout.bytes_from(first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first
@@ -2170,6 +2182,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
+    if full_array {crate::host::v121_count(8,total);}
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {

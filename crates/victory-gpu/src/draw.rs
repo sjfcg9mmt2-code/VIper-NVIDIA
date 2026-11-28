@@ -1732,7 +1732,7 @@ impl State {
         }?;
         let (mut addresses, mut constants) = (Vec::new(), Vec::new());
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
+        let mut written: Vec<u64> = t
             .used
             .iter()
             .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
@@ -1741,6 +1741,17 @@ impl State {
                 _ => None,
             })
             .collect();
+        if crate::host::v121_enabled("writes") {
+            let before=written.len();
+            if !t.stores && !t.stores_by_address {
+                // No buffer-writing instruction and no unclassified raw
+                // writer. Keep address preparation, only drop write claims.
+                written.clear();
+            } else {
+                written.sort_unstable();written.dedup();
+            }
+            crate::host::v121_count(11,(before-written.len()) as u64);
+        }
         for root in self.roots_ref(compute) {
             match root {
                 // (Of a program that only walks structures, the structures'
@@ -1993,8 +2004,16 @@ impl State {
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
-                let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
-                    crate::memory::Use::Builds { back: writes }
+                let builder=crate::pipeline::is_builder(self.pipeline as This);
+                let proven_readonly=!t.stores && !t.stores_by_address;
+                let proof=crate::host::v121_enabled("writes");
+                if proof {crate::host::v121_count(if proven_readonly{9}else{10},1);}
+                // Builder address discovery still runs even when the stage
+                // is read-only; only the back declaration is suppressed.
+                let back=writes && !(proof && proven_readonly);
+                if proof && builder && writes && !back {crate::host::v121_count(12,1);}
+                let use_ = if builder || writes && t.stores_by_address {
+                    crate::memory::Use::Builds { back }
                 } else {
                     crate::memory::Use::Reads
                 };
@@ -3728,6 +3747,7 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            if crate::host::v121_enabled("rt") {crate::host::v121_count(4,1);}
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
@@ -3788,6 +3808,9 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if crate::host::v121_enabled("rt") && crate::pipeline::is_builder(self.pipeline as This) {
+            crate::host::v121_count(3,1);
+        }
         if crate::host::v116_enabled("reflect") {
             let target = V116_REF_RESOURCE.load(Ordering::Relaxed);
             if target != 0 {
