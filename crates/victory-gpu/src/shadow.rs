@@ -2072,6 +2072,12 @@ pub(crate) fn unreadable_under_stats() -> u64 {
     UNREADABLE_UNDER.swap(0, Ordering::Relaxed)
 }
 
+// Keep the recovered benchmark unchanged until the repair is measured.
+fn unreadable_under_repair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V11_REPAIR_UNREADABLE").is_some_and(|v| v == "1"))
+}
+
 fn note_stale(why: usize) {
     STALE_WHY.store(why, Ordering::Relaxed);
 }
@@ -3904,7 +3910,7 @@ impl Shadow {
                 note_stale(2);
                 return true;
             }
-            if unreadable.into_inner() {
+            if unreadable.into_inner() && unreadable_under_repair() {
                 // The completed pages retain their stamps and uploads.
                 // The unreadable page remains stale; settle and re-query
                 // before allowing another submission to consume this copy.
