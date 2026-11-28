@@ -67,6 +67,19 @@ The benchmark uses the existing NVIDIA Streamline integration; obtain the SDK th
 
 V19 remains the stable comparison baseline on the main branch. This candidate contains independently controlled cache-key isolation, bounded texture queue selection, optional fresh-upload fairness and missing-pipeline diagnostics. It is not a completed architectural rewrite or a validated performance improvement. See [V20 validation and remaining work](docs/V20.md).
 
+## V20 implementation roadmap
+
+| Track | Priority | Status |
+| --- | --- | --- |
+| A — Memory ownership and allocation | P0 | Planned |
+| B — Shader correctness and execution | P1 | Planned |
+| C — Standalone hardware DXR research | P1 | Planned |
+| D — Streaming and descriptor integrity | P0 | Initial queue candidate; further work planned |
+| E — GPU scheduling and retirement | P0 | Planned |
+| F — Rendering correctness | P0/P1 | Initial pipeline diagnostics; further work planned |
+
+Current gate: native validation of the existing candidate. The [full V20 plan](docs/V20.md#execution-plan) defines deliverables, dependencies, independent diagnostics and release criteria. No new architecture or measured V20 gains are claimed.
+
 ## Quality priorities
 
 Our target is repeatable 30 rendered FPS with accurate geometry, lighting, shadows, reflections and texture detail across interior-like and dense exterior-like workloads. Menu FPS and generated frames do not count toward that target. Native DXR, resource generation tracking, shader semantics, residency and temporal correctness are research objectives, not completed features.
