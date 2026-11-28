@@ -1096,6 +1096,53 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
     out
 }
 
+/// Subtract an already joined (sorted, disjoint) exclusion index, producing
+/// piece-relative offsets in reusable scratch storage. The same exclusions
+/// apply to every piece in one land_card call, under the same merging lock.
+fn indexed_landing_parts(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut at = from;
+    let first = skip.partition_point(|&(_, end)| end <= from);
+    for &(a, b) in &skip[first..] {
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at - from, a - from));
+        }
+        at = at.max(b);
+        if at >= to {
+            return;
+        }
+    }
+    if at < to {
+        out.push((at - from, to - from));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_landing_matches_original_exclusions() {
+    let mut out = Vec::new();
+    for raw in [
+        vec![],
+        vec![(2, 5), (5, 8), (11, 13)],
+        vec![(12, 17), (1, 10), (3, 7), (8, 20), (23, 25)],
+        (0..128).map(|i| ((i * 37) % 80, (i * 37) % 80 + (i * 17) % 11 + 1)).collect(),
+    ] {
+        let index = joined(raw.clone());
+        for from in 0..100 {
+            for to in from + 1..101 {
+                indexed_landing_parts(from, to, &index, &mut out);
+                let expected: Vec<_> = outside(from, to, raw.iter().copied()
+                    .filter(|&(a, b)| a < to && b > from).collect())
+                    .into_iter().map(|(a,b)| (a-from,b-from)).collect();
+                assert_eq!(out, expected, "{from}..{to}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod relay_tests {
     use super::{Flights, changed_runs, merge_piece, outside};
@@ -4768,15 +4815,15 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
-            skip
+            joined(skip)
         };
         let mut put = 0;
+        let mut parts = Vec::new();
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            indexed_landing_parts(lo, hi, &skip, &mut parts);
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
