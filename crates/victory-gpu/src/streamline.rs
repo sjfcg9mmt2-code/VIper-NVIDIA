@@ -1334,7 +1334,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let ordered = if crate::host::v113_dlss() { camera.planes_in_order() } else { *camera };
+    let constants = ordered.constants(plan.asked.jitter, plan.asked.mvec);
+    crate::host::v113_dlss_note(camera.near > camera.far && camera.far > 0.0,
+        ordered.near != camera.near, constants.jitter_offset == [0.0, 0.0],
+        constants.mvec_scale.iter().any(|v| !v.is_finite() || *v == 0.0),
+        textures[EXPOSURE].is_none(), textures[REACTIVE].is_none());
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {

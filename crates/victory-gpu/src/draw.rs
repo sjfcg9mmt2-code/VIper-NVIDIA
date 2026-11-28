@@ -1836,7 +1836,11 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            let read_only = self.depth_state == DEPTH_READ;
+            let correct_read_only = read_only && crate::host::v113_depth();
+            if list.twin_use(self.depth as This, false, !correct_read_only) && read_only {
+                crate::host::v113_depth_read(correct_read_only);
+            }
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -3792,10 +3796,15 @@ impl State {
         // the bottom, the reflected direction is wrong and the estimate dark
         // (play session 2026-11-27: dark patches on the water around a boat).
         let alpha_too = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
+        let binding_check = crate::host::v113_reflection();
+        if role == Role::Miss {
+            crate::host::v113_reflection_layer(layer);
+        }
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {
             crate::ambient::note_miss(MissNote::Water);
+            crate::host::v113_reflection_note(0);
             return false;
         }
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
@@ -3887,6 +3896,19 @@ impl State {
                 .find(|(desc, _)| fits(desc))
         };
         let image = match role {
+            Role::Miss if binding_check => {
+                let fits = |d: &D3D12_RESOURCE_DESC| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26;
+                entry(ResourceType::Uav, at).filter(|(d, _)| fits(d)).or_else(|| {
+                    let mut found = t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                        .filter_map(|u| entry(ResourceType::Uav, (u.slot, u.table_offset_dwords)))
+                        .filter(|(d, _)| fits(d));
+                    let first = found.next()?;
+                    // Multiple views of one descriptor are fine; different
+                    // candidate outputs cannot be selected by format alone.
+                    if found.any(|(_, h)| h.ptr != first.1.ptr) { return None; }
+                    Some(first)
+                })
+            }
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
@@ -3912,6 +3934,7 @@ impl State {
             }),
             Role::Miss => usual_depth(MISS_DEPTH)
                 .filter(|(d, _)| {
+                    if binding_check && !depth_like(d) { return false; }
                     image.as_ref().is_some_and(|(i, _)| {
                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
                     })
@@ -3945,6 +3968,7 @@ impl State {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
+                crate::host::v113_reflection_note(1);
                 // Once per program: what its tables hold, so one run names
                 // the place of the rays' image and of the depth.
                 static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -4002,6 +4026,7 @@ impl State {
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
         if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+            if role == Role::Miss { crate::host::v113_reflection_note(2); }
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -4015,8 +4040,9 @@ impl State {
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
         });
-        if ran && role == Role::Miss {
-            crate::ambient::note_miss(MissNote::Ran(layer));
+        if role == Role::Miss {
+            crate::host::v113_reflection_note(if ran { 3 } else { 4 });
+            if ran { crate::ambient::note_miss(MissNote::Ran(layer)); }
         }
         ran
     }

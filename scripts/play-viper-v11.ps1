@@ -1,10 +1,15 @@
 # V11 controlled experiments. Compare the same scene, same camera and same duration.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('baseline','retire','geometry','repair','all')][string]$Stage = 'geometry',
+    [ValidateSet('baseline','retire','geometry','repair','all','v113')][string]$Stage = 'geometry',
     [switch]$FineOwnership,
     [switch]$Lighting,
-    [switch]$ShadowFilter
+    [switch]$ShadowFilter,
+    [switch]$DepthFix,
+    [switch]$ReflectionFix,
+    [switch]$DlssFix,
+    [switch]$StaticShadow,
+    [switch]$HeapClip
 )
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw 'Title executable not found.' }
@@ -28,10 +33,15 @@ $more = @{
     VICTORY_REFRESH_CHUNK = '1'
     VICTORY_BVH_BUILDER = '0'
     VICTORY_V11_ASYNC_RETIRE = $(if ($Stage -eq 'retire') { '1' } else { '0' })
-    VICTORY_V11_STRICT_GEOMETRY = $(if ($Stage -in @('geometry','all')) { '1' } else { '0' })
-    VICTORY_V11_FINE_OWNERSHIP = $(if ($FineOwnership -or $Stage -eq 'all') { '1' } else { '0' })
-    VICTORY_V11_LIGHTING = $(if ($Lighting -or $Stage -eq 'all') { '1' } else { '0' })
-    VICTORY_V11_SHADOW_FILTER = $(if ($ShadowFilter -or $Stage -eq 'all') { '1' } else { '0' })
+    VICTORY_V11_STRICT_GEOMETRY = $(if ($Stage -in @('geometry','all','v113')) { '1' } else { '0' })
+    VICTORY_V11_FINE_OWNERSHIP = $(if ($FineOwnership -or $Stage -in @('all','v113')) { '1' } else { '0' })
+    VICTORY_V11_LIGHTING = $(if ($Lighting -or $Stage -in @('all','v113')) { '1' } else { '0' })
+    VICTORY_V11_SHADOW_FILTER = $(if ($ShadowFilter -or $Stage -in @('all','v113')) { '1' } else { '0' })
+    VICTORY_V113_DEPTH = $(if ($DepthFix -or $Stage -eq 'v113') { '1' } else { '0' })
+    VICTORY_V113_REFLECTION = $(if ($ReflectionFix -or $Stage -eq 'v113') { '1' } else { '0' })
+    VICTORY_V113_DLSS = $(if ($DlssFix -or $Stage -eq 'v113') { '1' } else { '0' })
+    VICTORY_V113_STATIC_SHADOW = $(if ($StaticShadow -or $Stage -eq 'v113') { '1' } else { '0' })
+    VICTORY_V113_HEAP_CLIP = $(if ($HeapClip -or $Stage -eq 'v113') { '1' } else { '0' })
     VICTORY_V11_REPAIR_UNREADABLE = $(if ($Stage -eq 'repair') { '1' } else { '0' })
 }
 if ($more.VICTORY_V11_FINE_OWNERSHIP -eq '1' -and $more.VICTORY_V11_STRICT_GEOMETRY -ne '1') { throw 'Fine ownership requires strict geometry.' }

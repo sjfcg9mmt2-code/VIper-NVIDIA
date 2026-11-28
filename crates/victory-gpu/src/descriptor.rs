@@ -425,6 +425,15 @@ impl Drop for SyncedHeaps {
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
+static V113_SKIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn v113_heap_clip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V113_HEAP_CLIP").is_some_and(|v| v == "1"))
+}
+pub(crate) fn v113_log(frames: f64) {
+    tracing::info!("V11.3 heap scan per frame: {:.3} MiB outside host capacity skipped; enabled={}",
+        V113_SKIP.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames / 1048576.0, v113_heap_clip());
+}
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
@@ -477,6 +486,12 @@ pub(crate) fn sync_heaps() {
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
+            let clipped = if v113_heap_clip() {
+                range_end.min((start + u64::from(mirrored_count) * step) as usize).max(range_from)
+            } else { range_end };
+            V113_SKIP.fetch_add((range_end - clipped) as u64, Relaxed);
+            let range_end = clipped;
+            if range_from >= range_end { continue; }
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));

@@ -19,7 +19,22 @@ fn comparison_filter(filter: u32, enabled: bool) -> (u32, bool) {
     (if eligible && enabled { filter | 0x14 } else { filter }, eligible)
 }
 
+static STATIC_COMPARE: AtomicU64 = AtomicU64::new(0);
+static STATIC_PROMOTED: AtomicU64 = AtomicU64::new(0);
+fn v113_static() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V113_STATIC_SHADOW").is_some_and(|v| v == "1"))
+}
+pub(crate) fn static_filter(filter: u32) -> u32 {
+    let (after, eligible) = comparison_filter(filter, v113_static());
+    if eligible { STATIC_COMPARE.fetch_add(1, Ordering::Relaxed); }
+    if after != filter { STATIC_PROMOTED.fetch_add(1, Ordering::Relaxed); }
+    after
+}
 pub(crate) fn v11_log(frames: f64) {
+    tracing::info!("V11.3 static shadow samplers per frame: {:.2} point comparison, {:.2} promoted; enabled={}",
+        STATIC_COMPARE.swap(0, Ordering::Relaxed) as f64 / frames,
+        STATIC_PROMOTED.swap(0, Ordering::Relaxed) as f64 / frames, v113_static());
     tracing::info!("V11 shadow samplers per frame: {:.2} point comparison descriptions, {:.2} promoted to linear PCF; enabled={}",
         COMPARE_POINT.swap(0, Ordering::Relaxed) as f64 / frames,
         COMPARE_FILTERED.swap(0, Ordering::Relaxed) as f64 / frames, v11_shadow_filter());

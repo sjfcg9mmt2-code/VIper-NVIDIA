@@ -3262,6 +3262,49 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 static OWNERSHIP_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 static FINE_OWNERSHIP_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+static V113_DEPTH: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static V113_REFLECT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static V113_DLSS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static V113_WAITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(crate) fn v113_depth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V113_DEPTH").is_some_and(|v| v == "1"))
+}
+pub(crate) fn v113_reflection() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V113_REFLECTION").is_some_and(|v| v == "1"))
+}
+pub(crate) fn v113_dlss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V113_DLSS").is_some_and(|v| v == "1"))
+}
+pub(crate) fn v113_depth_read(correct: bool) {
+    V113_DEPTH[0].fetch_add(1, Ordering::Relaxed);
+    if correct { V113_DEPTH[1].fetch_add(1, Ordering::Relaxed); }
+}
+pub(crate) fn v113_reflection_note(i: usize) { V113_REFLECT[i].fetch_add(1, Ordering::Relaxed); }
+pub(crate) fn v113_reflection_layer(layer: u32) {
+    V113_REFLECT[5 + layer.min(3) as usize].fetch_add(1, Ordering::Relaxed);
+}
+pub(crate) fn v113_dlss_note(reversed: bool, corrected: bool, zero_jitter: bool, bad_mv: bool, auto: bool, no_reactive: bool) {
+    V113_DLSS[0].fetch_add(1, Ordering::Relaxed);
+    for (i, value) in [reversed, corrected, zero_jitter, bad_mv, auto, no_reactive].into_iter().enumerate() {
+        if value { V113_DLSS[i+1].fetch_add(1, Ordering::Relaxed); }
+    }
+}
+fn v113_log(frames: f64) {
+    let take = |c: &std::sync::atomic::AtomicU64| c.swap(0, Ordering::Relaxed) as f64 / frames;
+    let d = V113_DEPTH.each_ref().map(take);
+    let r = V113_REFLECT.each_ref().map(take);
+    let t = V113_DLSS.each_ref().map(take);
+    let w = V113_WAITS.each_ref().map(take);
+    tracing::info!("V11.3 depth per frame: read-only twin uses {:.2}, false writes avoided {:.2}, late plane uses {:.2}; enabled={}", d[0],d[1],d[2],v113_depth());
+    tracing::info!("V11.3 reflection per frame: layer excluded {:.2}, missing binding {:.2}, invalid format/size {:.2}, recorded {:.2}, declined {:.2}; layers 0/1/2/other {:.2}/{:.2}/{:.2}/{:.2}; enabled={}",r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],v113_reflection());
+    tracing::info!("V11.3 DLSS per frame: inputs {:.2}, reversed planes {:.2}, corrected {:.2}, zero jitter {:.2}, invalid/zero motion scale {:.2}, auto exposure {:.2}, missing reactive {:.2}; enabled={}",t[0],t[1],t[2],t[3],t[4],t[5],t[6],v113_dlss());
+    tracing::info!("V11.3 strict waits per frame: exact retry {:.2}, resolved without full settle {:.2}, full settle {:.2}",w[0],w[1],w[2]);
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -3956,6 +3999,8 @@ fn late_line(frames: f64) {
         "V11 fine ownership per frame: {:.2} MiB candidate hulls, {:.2} MiB exact conflict ranges, {:.1} ranges; enabled={}",
         fine[0]/1048576.0, fine[1]/1048576.0, fine[2], fine_ownership()
     );
+    v113_log(frames);
+    crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
     crate::land::log(frames);
@@ -5769,16 +5814,19 @@ impl Host {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
+                V113_WAITS[0].fetch_add(1, Ordering::Relaxed);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
                 crate::watch::ask_once(ranges);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
+                    V113_WAITS[1].fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             }
         }
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
+        V113_WAITS[2].fetch_add(1, Ordering::Relaxed);
         self.settle(submitted, WHY_STALE);
         crate::watch::ask_once(ranges);
     }
@@ -6963,6 +7011,7 @@ impl HostList {
         // (`twins_to_depth`). Counted.
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
+            V113_DEPTH[2].fetch_add(1, Ordering::Relaxed);
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
         }
         drop(twins);
