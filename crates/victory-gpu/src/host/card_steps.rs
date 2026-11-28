@@ -263,6 +263,8 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         _ => Ok(()),
     };
     let mut taken = vec![false; does.len()];
+    let fast=crate::host::v119_enabled("card");
+    let mut taken_count=0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
@@ -274,11 +276,16 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
     }
     while !more.is_empty() {
+        if fast { crate::host::v119_count(14,1); }
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
+            if fast && !taken[i] {
+                taken_count+=1;
+                crate::host::v119_count(15,1);
+            }
             taken[i] = true;
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
@@ -292,7 +299,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if (if fast { taken_count } else { taken.iter().filter(|t| **t).count() }) > MOST {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {

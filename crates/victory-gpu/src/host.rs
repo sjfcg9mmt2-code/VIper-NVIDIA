@@ -3439,6 +3439,34 @@ fn v118_log(frames: f64) {
     tracing::info!("V11.8 refresh per frame: grouped items {:.2}, claims {:.2}, batch wall ms {:.3}; enabled={}",c[9],c[10],c[11]/1000.0,v118_enabled("refresh"));
 }
 
+// V11.9: independent corrections and exact-work optimizations.
+static V119: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+pub(crate) fn v119_enabled(which: &str) -> bool {
+    static FLAGS: [OnceLock<bool>; 7] = [const { OnceLock::new() }; 7];
+    let (i,key) = match which {
+        "stable" => (0,"VICTORY_V119_STABLE"),
+        "reflect" => (1,"VICTORY_V119_REFLECT"),
+        "hair" => (2,"VICTORY_V119_HAIR"),
+        "ownership" => (3,"VICTORY_V119_OWNERSHIP"),
+        "refresh" => (4,"VICTORY_V119_REFRESH"),
+        "card" => (5,"VICTORY_V119_CARD"),
+        "batch" => (6,"VICTORY_V119_BATCH"),
+        _ => return false,
+    };
+    *FLAGS[i].get_or_init(|| std::env::var_os(key).is_some_and(|v| v == "1"))
+}
+pub(crate) fn v119_count(i: usize, n: u64) { V119[i].fetch_add(n,Ordering::Relaxed); }
+fn v119_log(frames: f64) {
+    let c = V119.each_ref().map(|x| x.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("V11.9 stable per frame: continuous gather passes {:.2}, current-radiance air passes {:.2}, continuous diffuse passes {:.2}; enabled={}",c[0],c[1],c[2],v119_enabled("stable"));
+    tracing::info!("V11.9 reflection per frame: local-only energy guard passes {:.2}; enabled={}",c[3],v119_enabled("reflect"));
+    tracing::info!("V11.9 fine-detail per frame: guarded scene composites {:.2}; enabled={}",c[4],v119_enabled("hair"));
+    tracing::info!("V11.9 ownership per frame: linear page scans {:.2}, pages examined {:.2}, scan ms {:.3}, relay source regions {:.2}, recorded copy regions {:.2}, copy recording ms {:.3}; enabled={}",c[5],c[6],c[7]/1000.0,c[8],c[9],c[10]/1000.0,v119_enabled("ownership"));
+    tracing::info!("V11.9 refresh per frame: journal index queries {:.2}, index rebuilds {:.2}, placed refresh jobs culled {:.2}; enabled={}",c[11],c[12],c[13],v119_enabled("refresh"));
+    tracing::info!("V11.9 card per frame: dependency rounds {:.2}, admitted steps {:.2}, ordered cuts {:.2}; enabled={}",c[14],c[15],c[16],v119_enabled("card"));
+    tracing::info!("V11.9 batch per frame: accepted joins {:.2}, limit refusals {:.2}, dependency refusals {:.2}; enabled={}",c[17],c[18],c[19],v119_enabled("batch"));
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -4139,6 +4167,7 @@ fn late_line(frames: f64) {
     v116_log(frames);
     v117_log(frames);
     v118_log(frames);
+    v119_log(frames);
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
@@ -5231,8 +5260,34 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let regions=check.as_ref().map_or(&pieces, |c| &c.copies);
+                if v119_enabled("ownership") {
+                    // Only coalesce adjacent commands with identical source
+                    // resource and contiguous source AND destination. The
+                    // piece records, offsets, checks and merge stay intact.
+                    let began=std::time::Instant::now();
+                    let mut i=0;
+                    let mut recorded=0;
+                    while i<regions.len() {
+                        let (shadow,lo,hi,at)=&regions[i];
+                        let mut end=*hi;
+                        let mut j=i+1;
+                        while j<regions.len() {
+                            let (next,nlo,nhi,nat)=&regions[j];
+                            if !std::sync::Arc::ptr_eq(shadow,next) || *nlo!=end
+                                || *nat!=*at+(end-*lo) as u64 { break; }
+                            end=*nhi; j+=1;
+                        }
+                        list.CopyBufferRegion(&buffer,*at,&shadow.buffer,*lo as u64,(end-*lo) as u64);
+                        recorded+=1; i=j;
+                    }
+                    v119_count(8,regions.len() as u64);
+                    v119_count(9,recorded);
+                    v119_count(10,began.elapsed().as_micros() as u64);
+                } else {
+                    for (shadow, lo, hi, at) in regions {
+                        list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    }
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5686,6 +5741,7 @@ impl Host {
         } {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
+                    if v119_enabled("card") { v119_count(16,1); }
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
                     self.execute_parts(lists, order, &first);
@@ -9000,6 +9056,15 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let many = spans.len() > FEW;
+        if many && v119_enabled("refresh") {
+            let all=spans.len();
+            // in_place is the same unconditional clean case as nothing_new;
+            // leave all watched/unwatched checks in their existing workers.
+            spans.retain(|(shadow,_,_)| !shadow.in_place());
+            let saved=(all-spans.len()) as u64;
+            v119_count(13,saved);
+            FLUSHES[2].fetch_add(saved,Ordering::Relaxed);
+        }
         if !many {
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
@@ -9142,6 +9207,13 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        if light && self.refreshes.len()>FEW && v119_enabled("refresh") {
+            let all=self.refreshes.len();
+            self.refreshes.retain(|(shadow,_,_)| !shadow.in_place());
+            let saved=(all-self.refreshes.len()) as u64;
+            v119_count(13,saved);
+            FLUSHES[2].fetch_add(saved,Ordering::Relaxed);
+        }
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();

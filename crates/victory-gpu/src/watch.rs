@@ -586,17 +586,35 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
+    let indexed=crate::host::v119_enabled("refresh");
+    if indexed { index_ahead(&mut ahead); }
+    let mut prefix=ahead.len();
+    let mut queries=0;
+    let mut rebuilds=0;
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
+        let covered=if indexed {
+            queries+=1;
+            // A sorted containment index plus a short append-only tail.
+            // Do not join neighboring ranges: legacy required one enclosing ask.
+            ahead_contains(&ahead[..prefix],first,last)
+                || ahead[prefix..].iter().any(|&(a,b)| a<=first && last<=b)
+        } else { ahead.iter().any(|&(a,b)| a<=first && last<=b) };
+        if !covered && let Some(pages) = kernel_written(first, last) {
             written.extend(pages);
-            ahead.push((first, last));
+            ahead.push((first,last));
+            if indexed && ahead.len()-prefix>=64 {
+                index_ahead(&mut ahead);
+                prefix=ahead.len(); rebuilds+=1;
+            }
         }
+    }
+    if indexed {
+        crate::host::v119_count(11,queries);
+        crate::host::v119_count(12,rebuilds);
     }
     note_hot(&written);
     let mut j = journal_mut();

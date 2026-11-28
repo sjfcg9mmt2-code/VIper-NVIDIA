@@ -267,7 +267,7 @@ RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
-#ifdef V118_SPATIAL
+#if defined(V118_SPATIAL) || defined(V119_STABLE) || defined(V119_REFLECT)
 float3 local_rgb(float2 uv) {
     float2 g = uv * float2(CX,CY)-0.5;
     int2 base = int2(floor(g));
@@ -297,6 +297,10 @@ float3 point_rgb(float2 uv) {
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
+#ifdef V119_STABLE
+    // The position must correspond to the same texel that supplied depth.
+    p = clamp(p, int2(0,0), int2(size)-1);
+#endif
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
 #ifdef V118_DEPTH
     // Exact finite reversed-Z reconstruction: z = n*f/(n+d*(f-n)).
@@ -377,6 +381,9 @@ void aggregate(uint3 at : SV_DispatchThreadID) {
     uint block=at.y*(CX/2)+at.x;
     float3 centre=0.0, energy=0.0;
     float area=0.0, zmin=1e10, zmax=0.0;
+#ifdef V119_STABLE
+    float lmin=1e10,lmax=0.0;
+#endif
     for(uint k=0;k<4;k++) {
         uint i=(at.y*2+(k>>1))*CX+at.x*2+(k&1);
         float4 c=cells[CELLS+1+i];
@@ -384,10 +391,22 @@ void aggregate(uint3 at : SV_DispatchThreadID) {
         area+=w;
         centre+=c.xyz*w;
         energy+=cells[i].rgb*w;
+#ifdef V119_STABLE
+        float l=max(dot(cells[i].rgb,LUMA),0.0);
+        lmin=min(lmin,l); lmax=max(lmax,l);
+#endif
         zmin=min(zmin,c.z);
         zmax=max(zmax,c.z);
     }
+#ifdef V119_STABLE
+    // Continuous transition band, not screen-space hysteresis: the latter
+    // would reuse unrelated surfaces when the camera moves.
+    float dz=(zmax-zmin)/max(0.15,0.12*zmin);
+    float dl=(lmax-lmin)/max(0.20,lmax);
+    float split=max(smoothstep(0.65,1.35,dz),smoothstep(0.45,0.85,dl)*smoothstep(0.25,1.0,lmax));
+#else
     float split=(zmax-zmin)>max(0.15,0.12*zmin)?1.0:0.0;
+#endif
     cells[AGG+2*block]=float4(centre/max(area,1e-6),area);
     cells[AGG+2*block+1]=float4(energy/max(area,1e-6),split);
 }
@@ -408,6 +427,20 @@ void gather(uint3 at : SV_DispatchThreadID) {
         float4 rgb=cells[AGG+2*block+1];
         // Fine evaluation near the receiver or across a depth boundary.
         float3 dc=coarse.xyz-p;
+#ifdef V119_STABLE
+        // Blend whole transport contributions (numerator and denominator)
+        // continuously. Only the transition band evaluates both paths.
+        float fine_weight=max(saturate(rgb.w),1.0-smoothstep(2.5,6.0,dot(dc,dc)/max(r2,1e-6)));
+        uint first=fine_weight>=1.0?1:0;
+        uint end=fine_weight<=0.0?1:5;
+        for(uint j=first;j<end;j++) {
+            uint k=j==0?0:j-1;
+            uint i=((block/(CX/2))*2+(k>>1))*CX+(block%(CX/2))*2+(k&1);
+            float4 c=coarse;
+            float3 L=rgb.rgb;
+            if(j!=0) { c=cells[CELLS+1+i]; L=cells[i].rgb; }
+            float blend=j==0?1.0-fine_weight:fine_weight;
+#else
         bool fine=rgb.w>0.5 || dot(dc,dc)<4.0*r2;
         uint count=fine?4:1;
         for(uint k=0;k<count;k++) {
@@ -415,6 +448,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
             float4 c=coarse;
             float3 L=rgb.rgb;
             if(fine) { c=cells[CELLS+1+i]; L=cells[i].rgb; }
+#endif
 #else
 #ifdef V117_GATHER
     // One representative of each 2x2 cell block, nearest the receiving
@@ -433,6 +467,9 @@ void gather(uint3 at : SV_DispatchThreadID) {
         float3 d = c.xyz - p;
         float dd = dot(d, d);
         float w = c.w / (dd + r2);
+#if defined(V119_STABLE) && defined(V118_AGGREGATE)
+        w *= blend;
+#endif
 #ifdef V11_LOCAL_TRANSPORT
         // The projected-area weighting alone over-represents far windows
         // and sky. Attenuate transport across depth discontinuities.
@@ -473,15 +510,25 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
+    float far = float(at.z) / float(d);
+    float3 c = scattered[at];
+#ifdef V119_STABLE
+    if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0.0; return; }
+    // Air can precede this frame's gather. Avoid reading its previous
+    // directional points entirely in this variant.
+    float current = dot(local_rgb((float2(at.xy)+0.5)/float2(w,h)),LUMA);
+    float room = max(dot(cells[CELLS].rgb,LUMA),0.0);
+    if (isnan(current)||isinf(current)||isnan(room)||isinf(room)) return;
+    current=max(current,0.0);
+    float cap=0.65*lerp(current,min(room,2.0*current),far*far);
+#else
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
 #ifdef V118_SPATIAL
     seen_there = point_rgb((float2(at.xy)+0.5)/float2(w,h));
 #endif
-    float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
 #ifdef V11_LOCAL_TRANSPORT
     float local = max(dot(seen_there, LUMA), 0.0);
     // Near the camera, do not use a bright remote window's room average
@@ -517,6 +564,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (isnan(bounded) || isinf(bounded)) return;
     cap = min(cap,bounded);
 #endif
+#endif // V119_STABLE
     float has = dot(c, LUMA);
     if (has > cap && has > 0.0) scattered[at] = c * (cap / has);
 }
@@ -611,9 +659,22 @@ void limit_reflection(uint3 at : SV_DispatchThreadID) {
     if (isnan(local_energy) || isinf(local_energy) || isnan(global_energy) || isinf(global_energy)) return;
     // Keep ordinary radiance, reduce only extreme outliers. The floor
     // avoids extinguishing reflections in a dark/uncaptured cell.
+#ifdef V119_REFLECT
+    // The local screen cell is not a material or incident direction.
+    // Never let the room mean boost a reflection budget. Attenuate
+    // high-energy outliers smoothly, without tinting or inventing a
+    // glass/metal classification from colour alone.
+    float cap=max(0.10,2.0*min(local_energy,max(global_energy,0.10)));
+    float has=dot(max(c,0.0),LUMA);
+    float knee=0.65*cap;
+    float excess=max(has-knee,0.0);
+    float limited=knee+excess/(1.0+excess/max(cap-knee,1e-6));
+    if(has>knee) reflected[at.xy]=max(c,0.0)*(min(has,limited)/has);
+#else
     float cap = max(0.10, 3.0*max(local_energy,0.25*global_energy));
     float has = dot(max(c,0.0),LUMA);
     if (has>cap) reflected[at.xy] = max(c,0.0)*(cap/has);
+#endif
 }
 #endif
 
@@ -750,7 +811,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #ifdef V115_LOCAL_ENERGY
     // Per-channel max invents a third light and can raise its luminance
     // above both inputs. Select one complete estimate instead.
+#ifdef V119_STABLE
+    // No hard switch between differently coloured estimates as their
+    // luminances cross. A convex combination cannot exceed the brighter.
+    float wl=dot(was,LUMA), fl=dot(found,LUMA);
+    float width_l=max(0.015,0.15*max(wl,fl));
+    float3 now=lerp(found,was,smoothstep(-width_l,width_l,wl-fl));
+#else
     float3 now = dot(was, LUMA) >= dot(found, LUMA) ? was : found;
+#endif
 #else
     float3 now = max(was, found);
 #endif
@@ -809,7 +878,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         let aggregate = if crate::host::v118_enabled("aggregate") { "#define V118_AGGREGATE 1\n" } else { "" };
         let spatial = if crate::host::v118_enabled("spatial") { "#define V118_SPATIAL 1\n" } else { "" };
         let depth = if crate::host::v118_enabled("depth") { "#define V118_DEPTH 1\n" } else { "" };
-        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}{shadow}{energy}{gather}{aggregate}{spatial}{depth}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let stable=if crate::host::v119_enabled("stable") { "#define V119_STABLE 1\n" } else { "" };
+        let reflection=if crate::host::v119_enabled("reflect") { "#define V119_REFLECT 1\n" } else { "" };
+        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}{shadow}{energy}{gather}{aggregate}{spatial}{depth}{stable}{reflection}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1057,6 +1128,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             run(&pass.gather, 20, 45, 1);
             if crate::host::v118_enabled("aggregate") {
                 crate::host::v118_count(1,1);
+                if crate::host::v119_enabled("stable") { crate::host::v119_count(0,1); }
             } else if crate::host::v117_enabled("gather") {
                 crate::host::v117_count(7, 1);
                 crate::host::v117_count(8, 160*90*64*36*3/4);
@@ -1076,6 +1148,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
                 if crate::host::v117_enabled("light") { crate::host::v117_count(5, 1); }
                 if crate::host::v118_enabled("spatial") { crate::host::v118_count(2,1); }
+                if crate::host::v119_enabled("stable") { crate::host::v119_count(1,1); }
             },
             Role::Resolve => {
                 if constant == 0.0 {
@@ -1084,6 +1157,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 if crate::host::v117_enabled("shadow") { crate::host::v117_count(1, 1); }
+                if crate::host::v119_enabled("stable") { crate::host::v119_count(2,1); }
                 if crate::host::v117_enabled("light") { crate::host::v117_count(6, 1); }
                 if feedback { crate::host::v116_count(15, 1); }
                 if crate::host::v115_enabled("light") {
@@ -1097,6 +1171,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if views.limit_only {
                     run(&pass.limit_reflection, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                     crate::host::v117_count(3, 1);
+                    if crate::host::v119_enabled("reflect") { crate::host::v119_count(3,1); }
                     if crate::host::v118_enabled("spatial") { crate::host::v118_count(3,1); }
                 } else {
                     run(&pass.place, 8, 9, 1);

@@ -41,7 +41,22 @@ float4 ps(V v) : SV_Target {
     float3 delta = s.rgb - (a+b+c+d)*0.25;
     float contrast = max(hi.r-lo.r,max(hi.g-lo.g,hi.b-lo.b));
     float gain = 0.32 * (1.0-smoothstep(0.08,0.35,contrast));
+#ifdef V119_HAIR
+    // Scene-only heuristic: dark, alternating subpixel-scale strands and
+    // high-frequency extrema should not receive full sharpening.
+    // No alpha/coverage/material mask exists on this composited plane.
+    const float3 luma=float3(0.2126,0.7152,0.0722);
+    float y=dot(s.rgb,luma);
+    float ax=dot(a,luma), bx=dot(b,luma), cy=dot(c,luma), dy=dot(d,luma);
+    float cross_detail=max(abs(2*y-ax-bx),abs(2*y-cy-dy));
+    float edge=max(abs(ax-bx),abs(cy-dy));
+    float strand=smoothstep(0.015,0.10,cross_detail)* (1.0-smoothstep(0.02,0.13,edge));
+    float darkness=1.0-smoothstep(0.10,0.40,y);
+    gain*=1.0-0.85*max(strand,0.65*darkness);
+    s.rgb=clamp(s.rgb+clamp(gain*delta,-0.018,0.018),lo,hi);
+#else
     s.rgb = clamp(s.rgb + clamp(gain*delta,-0.025,0.025),lo,hi);
+#endif
 #endif
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
@@ -62,7 +77,8 @@ unsafe impl Sync for Composer {}
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let source = if crate::host::v117_enabled("sharp") {
-        format!("#define V117_SHARP 1\n{SOURCE}")
+        let guard=if crate::host::v119_enabled("hair") { "#define V119_HAIR 1\n" } else { "" };
+        format!("#define V117_SHARP 1\n{guard}{SOURCE}")
     } else { SOURCE.to_owned() };
     // SAFETY: the source and names live through the call; the out pointer is
     // ours.
@@ -206,7 +222,10 @@ impl Composer {
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
-        if crate::host::v117_enabled("sharp") { crate::host::v117_count(0, 1); }
+        if crate::host::v117_enabled("sharp") {
+            crate::host::v117_count(0, 1);
+            if crate::host::v119_enabled("hair") { crate::host::v119_count(4,1); }
+        }
         Ok(())
     }
 }

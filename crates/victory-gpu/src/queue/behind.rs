@@ -587,9 +587,15 @@ impl Work for Job {
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                if count >= most || lists.1.len() + runs.len() > most_lists {
+                    if crate::host::v119_enabled("batch") { crate::host::v119_count(18,1); }
                     return Err(next);
                 }
+                if !crate::host::joinable(hosts(), &runs) {
+                    if crate::host::v119_enabled("batch") { crate::host::v119_count(19,1); }
+                    return Err(next);
+                }
+                if crate::host::v119_enabled("batch") { crate::host::v119_count(17,1); }
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }

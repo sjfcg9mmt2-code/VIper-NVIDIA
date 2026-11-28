@@ -2912,6 +2912,22 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+    if crate::host::v119_enabled("ownership") {
+        let began=std::time::Instant::now();
+        let first=(a/PAGE).max(base);
+        let last=e.div_ceil(PAGE).min(base.saturating_add(copied.len()));
+        let mut at=written.partition_point(|&(p,_)| p<first);
+        let mut out=Vec::new();
+        for page in first..last {
+            while at<written.len() && written[at].0<page { at+=1; }
+            let old=copied[page-base];
+            if old==0 || written.get(at).is_some_and(|&(p,w)|p==page && w>old) { out.push(page); }
+        }
+        crate::host::v119_count(5,1);
+        crate::host::v119_count(6,last.saturating_sub(first) as u64);
+        crate::host::v119_count(7,began.elapsed().as_micros() as u64);
+        return out;
+    }
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
         .filter(|&page| match copied.get(page - base) {
