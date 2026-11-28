@@ -1,7 +1,7 @@
 # V11 controlled experiments. Compare the same scene, same camera and same duration.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('baseline','retire')][string]$Stage = 'baseline'
+    [ValidateSet('baseline','retire','geometry')][string]$Stage = 'baseline'
 )
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw 'Title executable not found.' }
@@ -11,16 +11,21 @@ if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { throw 'Build the re
 $revision = (& git -C $repo rev-parse HEAD)
 if ($LASTEXITCODE -ne 0 -or -not $revision) { throw 'Cannot identify source revision.' }
 $binary = (Get-FileHash -LiteralPath $victory -Algorithm SHA256 -ErrorAction Stop).Hash
+# The recovered V11 benchmark uses these persistent cache and data roots.
+# Keep an explicit user override, but don't fall back to a cold cache after reboot.
+if (-not $env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'VIper-V10\cache' }
+if (-not $env:VICTORY_DATA_DIR) { $env:VICTORY_DATA_DIR = Join-Path $env:LOCALAPPDATA 'VIper-V10\data' }
 $more = @{
     VICTORY_V11_STAGE = $Stage
     VICTORY_V11_SOURCE = $revision.Trim()
     VICTORY_V11_BINARY_SHA256 = $binary
     VICTORY_WC_NO_BACK = '0'
     VICTORY_WC_BAR = '0'
-    VICTORY_WINDOWS_BAR_MB = '0'
+    VICTORY_WINDOWS_BAR_MB = '1024'
     VICTORY_REFRESH_CHUNK = '1'
     VICTORY_BVH_BUILDER = '0'
     VICTORY_V11_ASYNC_RETIRE = $(if ($Stage -eq 'retire') { '1' } else { '0' })
+    VICTORY_V11_STRICT_GEOMETRY = $(if ($Stage -eq 'geometry') { '1' } else { '0' })
 }
 Write-Host "V11 experiment: $Stage; DLSS Quality; no frame generation; CPU readback enabled"
 # Keep all other settings identical, including the mapped-memory budget.
