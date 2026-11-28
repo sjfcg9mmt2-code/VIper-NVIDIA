@@ -1309,6 +1309,20 @@ struct Due {
     fresh: Vec<(u64, u32, u64)>,
 }
 
+static V20_TEXTURE_ORDER: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn v20_texture_order_line(frames: f64) {
+    let [calls, retries, fresh, selected, selected_fresh, us] =
+        V20_TEXTURE_ORDER.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if calls != 0 {
+        tracing::info!(
+            calls, retries, fresh, selected, selected_fresh,
+            ms_per_frame = us as f64 / 1000.0 / frames,
+            "V20 texture selection: input and selected entries (not completed uploads)"
+        );
+    }
+}
+
 impl Due {
     /// Up to `max` of them, in the order [`TextureQueue::due`] serves them.
     #[cfg(test)]
@@ -1319,24 +1333,90 @@ impl Due {
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        static BOUNDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static FAIR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let bounded = *BOUNDED.get_or_init(|| std::env::var_os("VICTORY_V20_TEXTURE_SELECT").is_none_or(|v| v != "0"));
+        let fair = *FAIR.get_or_init(|| std::env::var_os("VICTORY_V20_TEXTURE_FAIR").is_some_and(|v| v == "1"));
+        let started = std::time::Instant::now();
+        let again = self.again.len();
+        let fresh = self.fresh.len();
+        let (order, known, selected_fresh) = self.ordered_with(max, bounded, fair);
+        for (counter, value) in V20_TEXTURE_ORDER.iter().zip([
+            1, again as u64, fresh as u64, order.len() as u64,
+            selected_fresh as u64, started.elapsed().as_micros() as u64,
+        ]) {
+            counter.fetch_add(value, Ordering::Relaxed);
+        }
+        (order, known)
+    }
+
+    /// Select exactly the requested prefix of the legacy ordering unless
+    /// fairness is explicitly enabled. A write number is unique in its heap.
+    fn ordered_with(self, max: usize, bounded: bool, fair: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, usize) {
         let Due { mut again, mut fresh } = self;
-        // By the number of the write, counted over the run.
+        // Keep the normal retry-first policy for uncongested queues and for
+        // a single request. On overload, reserve up to one quarter of the
+        // selection for fresh writes; never reorder within either class.
+        let reserve = if fair && max > 1 && !fresh.is_empty()
+            && again.len().saturating_add(fresh.len()) > max {
+            fresh.len().min((max / 4).max(1))
+        } else { 0 };
+        let retry_count = again.len().min(max - reserve);
+        let fresh_count = fresh.len().min(max - retry_count);
+        if bounded && retry_count < again.len() {
+            again.select_nth_unstable_by(retry_count, |a, b| b.2.cmp(&a.2));
+            again.truncate(retry_count);
+        }
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
-        fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
-        let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        again.truncate(retry_count);
+        let newest = fresh_count.div_ceil(2);
+        let oldest = fresh_count / 2;
+        // The legacy sequence takes alternating extrema. Partition both ends
+        // without sorting the middle of a large queue that cannot be served.
+        if bounded && fresh_count < fresh.len() {
+            if newest > 0 {
+                fresh.select_nth_unstable_by(newest, |a, b| b.2.cmp(&a.2));
+                fresh[..newest].sort_unstable_by(|a, b| b.2.cmp(&a.2));
+            }
+            let rest = &mut fresh[newest..];
+            if oldest > 0 {
+                rest.select_nth_unstable_by(oldest, |a, b| a.2.cmp(&b.2));
+                rest[..oldest].sort_unstable_by(|a, b| b.2.cmp(&a.2));
+            }
+            fresh.truncate(fresh_count);
+        } else {
+            fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        }
         let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
+        let mut new_order = Vec::with_capacity(fresh_count);
+        while new_order.len() < fresh_count {
+            new_order.push((fresh[new].1, fresh[new].2));
             new += 1;
-            if new < old && order.len() < max {
+            if new_order.len() < fresh_count {
                 old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+                new_order.push((fresh[old].1, fresh[old].2));
             }
         }
-        order.truncate(max);
-        known.resize(order.len(), None);
-        (order, known)
+        let mut order = Vec::with_capacity(retry_count + fresh_count);
+        let mut known = Vec::with_capacity(retry_count + fresh_count);
+        let mut next = new_order.into_iter();
+        for (i, &(_, index, write, checked)) in again.iter().enumerate() {
+            // Put fresh work into the actual prefix, not merely at the end
+            // of a selection that the byte/time budget might never reach.
+            if reserve > 0 && i % 3 == 0 {
+                if let Some(slot) = next.next() {
+                    order.push(slot);
+                    known.push(None);
+                }
+            }
+            order.push((index, write));
+            known.push(checked);
+        }
+        for slot in next {
+            order.push(slot);
+            known.push(None);
+        }
+        (order, known, fresh_count)
     }
 }
 
@@ -6154,6 +6234,38 @@ mod tests {
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    #[test]
+    fn v20_bounded_selection_matches_legacy_order_and_metadata() {
+        for retries in 0..24usize {
+            for fresh in 0..24usize {
+                for max in 0..50usize {
+                    let make = || Due {
+                        again: (0..retries).rev().map(|i| (0, i as u32, (i * 3 + 1) as u64,
+                            Some((1, 2, 3, 4, i as u64)))).collect(),
+                        fresh: (0..fresh).rev().map(|i| (0, 100 + i as u32, (i * 3 + 2) as u64)).collect(),
+                    };
+                    assert_eq!(make().ordered_with(max, true, false), make().ordered_with(max, false, false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v20_fair_selection_admits_fresh_work_without_losing_retry_metadata() {
+        let due = Due {
+            again: (0..20).map(|i| (0, i, u64::from(i) + 1, Some((1, 2, 3, 4, u64::from(i))))).collect(),
+            fresh: (0..20).map(|i| (0, 100 + i, 100 + u64::from(i))).collect(),
+        };
+        let (order, known, fresh) = due.ordered_with(8, true, true);
+        assert_eq!(order.len(), 8);
+        assert_eq!(fresh, 2);
+        assert_eq!(order[0].0, 119);
+        assert_eq!(order[4].0, 100);
+        assert_eq!(known[0], None);
+        assert_eq!(known[1], Some((1, 2, 3, 4, 19)));
+        assert_eq!(known.iter().filter(|x| x.is_some()).count(), 6);
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

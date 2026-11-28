@@ -97,6 +97,18 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // The translator publishes its own complete switch inventory. Include
+        // it in addition to the historical host-side fields; a new lowering
+        // option must not silently reuse a translation from another run.
+        if std::env::var_os("VICTORY_V20_CACHE_KEY").is_none_or(|v| v != "0") {
+            let fingerprint = victory_shader::emit::translation_fingerprint();
+            bytes.extend_from_slice(b"v20-translation-fingerprint");
+            bytes.extend_from_slice(&(fingerprint.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&fingerprint);
+            tracing::info!("V20 cache: translator fingerprint enabled");
+        } else {
+            tracing::info!("V20 cache: historical key fields only");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

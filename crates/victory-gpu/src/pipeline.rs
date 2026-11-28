@@ -472,6 +472,11 @@ pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
 
+#[cfg(windows)]
+pub(crate) fn v20_misses() -> [u64; 3] {
+    make::v20_misses()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

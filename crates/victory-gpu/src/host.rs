@@ -9821,6 +9821,15 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
+        let [pending, translation_failed, other_rejection] = crate::pipeline::v20_misses();
+        if pending != 0 || translation_failed != 0 || other_rejection != 0 {
+            tracing::info!(
+                pending, translation_failed, other_rejection,
+                frames, intentional_per_frame = left_out,
+                "V20 missing pipeline requests (not unique pipelines or draw counts)"
+            );
+        }
+        crate::descriptor::host::v20_texture_order_line(frames);
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;

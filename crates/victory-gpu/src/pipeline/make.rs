@@ -265,6 +265,19 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// purpose ([`left_out`]), since the last [`take_left_out`].
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
+// Missing host requests after the wait budget: pending, translation failed,
+// other host rejection. Requests are not necessarily individual draw calls.
+static V20_MISSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn v20_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V20_PIPELINE_CENSUS").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn v20_misses() -> [u64; 3] {
+    V20_MISSES.each_ref().map(|n| n.swap(0, Ordering::Relaxed))
+}
+
 /// See [`LEFT_OUT`] (for the frame line).
 pub(crate) fn take_left_out() -> u64 {
     LEFT_OUT.swap(0, Ordering::Relaxed)
@@ -291,7 +304,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
-    p.made.get()?.as_ref()
+    match p.made.get() {
+        Some(Some(host)) => Some(host),
+        state => {
+            if v20_census() {
+                let reason = match state {
+                    None => 0,
+                    Some(None) if p.shaders.iter().any(|s| matches!(s.translated.get(), Some(None))) => 1,
+                    _ => 2,
+                };
+                V20_MISSES[reason].fetch_add(1, Ordering::Relaxed);
+            }
+            None
+        }
+    }
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
