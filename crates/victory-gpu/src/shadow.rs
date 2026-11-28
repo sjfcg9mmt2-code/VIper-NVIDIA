@@ -4815,8 +4815,10 @@ impl Shadow {
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
-            joined(skip)
+            skip
         };
+        // Normalise after releasing dirty/sent locks.
+        let skip = joined(skip);
         let mut put = 0;
         let mut parts = Vec::new();
         for &(lo, hi, now) in pieces {
