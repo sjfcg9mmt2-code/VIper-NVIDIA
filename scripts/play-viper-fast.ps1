@@ -1,7 +1,6 @@
 # VIper V10.3: optional aggressive profile, not a validated performance claim.
 param(
-    [Parameter(Mandatory)][string]$Exe,
-    [switch]$FrameGen
+    [Parameter(Mandatory)][string]$Exe
 )
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Title executable not found." }
@@ -17,10 +16,6 @@ $more = @{
     VICTORY_REFRESH_CHUNK = '1'
     VICTORY_WINDOWS_BAR_MB = '1024'
 }
-Write-Host 'VIper V10.3: Series S, DLSS Performance, readback ON, RT OFF, experimental mapped windows (up to 1024 MiB).'
-if ($FrameGen) {
-    Write-Host '3X frame generation requested; displayed FPS is not rendered FPS.'
-    & "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build release -SeriesS -Dlss performance -FrameGen -FrameGenX 3 -FgType dlss -Fps 1000 -IgnoreSavedSettings -More $more
-} else {
-    & "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build release -SeriesS -Dlss performance -NoFrameGenReady -Fps 1000 -IgnoreSavedSettings -More $more
-}
+# Measure only rendered frames; do not initialise either frame-generation backend.
+Write-Host 'VIper V10.3: Series S, DLSS Quality, frame generation OFF, readback ON, RT OFF, experimental mapped windows (up to 1024 MiB).'
+& "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build release -SeriesS -Dlss quality -NoFrameGenReady -Fps 1000 -IgnoreSavedSettings -More $more
