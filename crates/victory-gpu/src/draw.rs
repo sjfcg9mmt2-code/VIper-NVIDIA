@@ -1870,6 +1870,16 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        if crate::host::v114_enabled("depth") {
+            // The plane pass changes root signatures, heaps, pipeline, OM,
+            // viewport, scissor and topology. Only insert it where replay
+            // has all the state it needs, before binding any new title work.
+            let replayable = self.targets_set && self.topology_set
+                && !self.viewports.is_empty() && !self.scissors.is_empty();
+            if list.v114_planes_before_bind(replayable) {
+                self.replay(list);
+            }
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -3964,6 +3974,20 @@ impl State {
             }),
             Role::Radiance | Role::Air => image,
         };
+        let depth = depth.or_else(|| {
+            if role != Role::Miss || layer != crate::ambient::MISS_OPAQUE
+                || !crate::host::v114_enabled("reflect")
+                || !p.name.contains("06bb6e728c7c99bf") { return None; }
+            crate::host::v114_count(3, 1);
+            let (of, _) = image.as_ref()?;
+            let (d, h) = usual_depth((1, 96))?;
+            if of.Format.0 == 26 && d.Format.0 == 41
+                && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && (d.Width, d.Height) == (of.Width, of.Height) {
+                crate::host::v114_count(4, 1);
+                Some((d, h))
+            } else { None }
+        });
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
@@ -4042,7 +4066,12 @@ impl State {
         });
         if role == Role::Miss {
             crate::host::v113_reflection_note(if ran { 3 } else { 4 });
-            if ran { crate::ambient::note_miss(MissNote::Ran(layer)); }
+            if ran {
+                crate::ambient::note_miss(MissNote::Ran(layer));
+                if (seen.Width, seen.Height) == (of.Width, of.Height) {
+                    crate::host::v114_count(5, 1);
+                }
+            }
         }
         ran
     }

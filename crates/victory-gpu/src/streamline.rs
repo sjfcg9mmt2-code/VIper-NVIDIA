@@ -1197,6 +1197,15 @@ pub(crate) fn submitted(id: u64) {
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
     let camera = up.camera;
+    if up.resources[EXPOSURE].0.is_null() { crate::host::v114_count(8, 1); }
+    if camera.flags & plan::FFX_AUTO_EXPOSURE != 0 { crate::host::v114_count(9, 1); }
+    if up.resources[REACTIVE].0.is_null() { crate::host::v114_count(10, 1); }
+    if !up.resources[5].0.is_null() { crate::host::v114_count(11, 1); }
+    let pre_exposure = if crate::host::v114_enabled("temporal")
+        && (!up.pre_exposure.is_finite() || up.pre_exposure <= 0.0) {
+        crate::host::v114_count(12, 1);
+        1.0
+    } else { up.pre_exposure };
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
@@ -1227,10 +1236,11 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    let recorded = match record(host.list.as_raw(), &textures, &camera, pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    crate::ambient::v114_camera(camera);
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;

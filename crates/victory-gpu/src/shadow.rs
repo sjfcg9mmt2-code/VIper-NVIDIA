@@ -1074,6 +1074,19 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
+fn v114_landing_parts(from: usize, to: usize, skip: &[(usize,usize)], out: &mut Vec<(usize,usize)>) {
+    out.clear();
+    let mut at = from;
+    let first = skip.partition_point(|&(_, end)| end <= from);
+    for &(a,b) in &skip[first..] {
+        if a >= to { break; }
+        if a > at { out.push((at - from, a - from)); }
+        at = at.max(b);
+        if at >= to { break; }
+    }
+    if at < to { out.push((at - from, to - from)); }
+}
+
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
     let mut out = Vec::new();
@@ -1098,7 +1111,23 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, changed_runs, merge_piece, outside};
+    use super::{Flights, changed_runs, merge_piece, outside, joined, v114_landing_parts};
+
+    #[test]
+    fn indexed_landing_matches_legacy() {
+        for input in [vec![], vec![(1,8),(4,12),(20,30)], vec![(0,100),(3,4)], vec![(8,10),(10,20),(50,60)]] {
+            let index = joined(input.clone());
+            let mut parts = Vec::new();
+            for lo in 0..100 {
+                for hi in lo+1..101 {
+                    let near = input.iter().copied().filter(|&(a,b)| a < hi && b > lo).collect();
+                    let expected: Vec<_> = outside(lo,hi,near).into_iter().map(|(a,b)|(a-lo,b-lo)).collect();
+                    v114_landing_parts(lo,hi,&index,&mut parts);
+                    assert_eq!(parts, expected);
+                }
+            }
+        }
+    }
 
     /// A range two flights declared is free only when both are done, in
     /// either order; a submission that declares it many times counts once.
@@ -4825,13 +4854,25 @@ impl Shadow {
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        let indexed = crate::host::v114_enabled("land");
+        let began = std::time::Instant::now();
+        let skip = if indexed { joined(skip) } else { skip };
+        let mut parts = Vec::new();
+        if indexed { crate::host::v114_count(14, began.elapsed().as_micros() as u64); }
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            if indexed {
+                let began = std::time::Instant::now();
+                v114_landing_parts(lo, hi, &skip, &mut parts);
+                crate::host::v114_count(13, 1);
+                crate::host::v114_count(14, began.elapsed().as_micros() as u64);
+            } else {
+                let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+                parts = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.

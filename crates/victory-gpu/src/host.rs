@@ -1674,9 +1674,9 @@ fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+) -> bool {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return false;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -1690,7 +1690,7 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return false;
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
@@ -1761,6 +1761,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    true
 }
 
 /// Records into `list` the copy of a depth texture into its colour twin
@@ -3305,6 +3306,35 @@ fn v113_log(frames: f64) {
     tracing::info!("V11.3 strict waits per frame: exact retry {:.2}, resolved without full settle {:.2}, full settle {:.2}",w[0],w[1],w[2]);
 }
 
+static V114: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+pub(crate) fn v114_enabled(which: &str) -> bool {
+    static DEPTH: OnceLock<bool> = OnceLock::new();
+    static REFLECT: OnceLock<bool> = OnceLock::new();
+    static LIGHT: OnceLock<bool> = OnceLock::new();
+    static TEMPORAL: OnceLock<bool> = OnceLock::new();
+    static LAND: OnceLock<bool> = OnceLock::new();
+    let (slot, key) = match which {
+        "depth" => (&DEPTH, "VICTORY_V114_DEPTH"),
+        "reflect" => (&REFLECT, "VICTORY_V114_REFLECT"),
+        "light" => (&LIGHT, "VICTORY_V114_LIGHT"),
+        "temporal" => (&TEMPORAL, "VICTORY_V114_TEMPORAL"),
+        "land" => (&LAND, "VICTORY_V114_LAND"),
+        _ => return false,
+    };
+    *slot.get_or_init(|| std::env::var_os(key).is_some_and(|v| v == "1"))
+}
+pub(crate) fn v114_count(i: usize, n: u64) {
+    V114[i].fetch_add(n, Ordering::Relaxed);
+}
+fn v114_log(frames: f64) {
+    let c = V114.each_ref().map(|x| x.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!("V11.4 depth per frame: early passes {:.2}, failed passes {:.2}, deferred for incomplete state {:.2}; enabled={}", c[0],c[1],c[2],v114_enabled("depth"));
+    tracing::info!("V11.4 reflection per frame: scoped fallback attempts {:.2}, accepted bindings {:.2}, half-size passes recorded {:.2}; enabled={}", c[3],c[4],c[5],v114_enabled("reflect"));
+    tracing::info!("V11.4 lighting per frame: matched camera {:.2}, camera fallback {:.2}; enabled={}",c[6],c[7],v114_enabled("light"));
+    tracing::info!("V11.4 temporal per frame: title exposure absent {:.2}, auto exposure requested {:.2}, reactive absent {:.2}, transparency supplied {:.2}, invalid pre-exposure corrected {:.2}; enabled={}",c[8],c[9],c[10],c[11],c[12],v114_enabled("temporal"));
+    tracing::info!("V11.4 landing per frame: indexed pieces {:.2}, {:.3} ms CPU range planning; enabled={}",c[13],c[14]/1000.0,v114_enabled("land"));
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -4000,6 +4030,7 @@ fn late_line(frames: f64) {
         fine[0]/1048576.0, fine[1]/1048576.0, fine[2], fine_ownership()
     );
     v113_log(frames);
+    v114_log(frames);
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
@@ -7036,15 +7067,50 @@ impl HostList {
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &crate::resource::Twin,
-    ) {
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = &twin.plane else { return false };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        let ran = record_plane_pass(&self.list, &depth.texture, &plane.texture);
         self.settle(plane, UNORDERED_ACCESS);
+        ran
+    }
+
+    // Only planes written earlier in this very list. The original close
+    // path remains the fallback. Never change a plane's bookkeeping until
+    // its reconstruction actually recorded.
+    pub(crate) fn v114_planes_before_bind(&self, replayable: bool) -> bool {
+        let written: Vec<_> = {
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            twins.iter().filter(|(_, u)| u.twin.plane.is_some()
+                && !u.writing && (u.behind[0] == Some(true) || u.late))
+                .map(|(&key, u)| (key, u.depth.clone(), u.twin.clone(), u.behind[0] == Some(true)))
+                .collect()
+        };
+        if written.is_empty() { return false; }
+        if !replayable {
+            v114_count(2, written.len() as u64);
+            return false;
+        }
+        for (key, depth, twin, copy) in written {
+            if copy { self.twin_copy(&depth, &twin, false); }
+            if self.pass_plane(&depth, &twin) {
+                if let Some(u) = self.twins.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+                    u.behind[0] = Some(false);
+                    u.late = false;
+                }
+                self.settle(&depth, 0x40 | 0x80);
+                v114_count(0, 1);
+            } else {
+                v114_count(1, 1);
+            }
+        }
+        // Even an unsuccessful attempt can record barriers. Replay the
+        // title's known state before its next bind.
+        true
     }
 
     /// Records the copy of a depth texture into its colour twin (`colour`)

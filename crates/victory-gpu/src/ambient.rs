@@ -195,6 +195,27 @@ pub(crate) fn v11_log(frames: f64) {
         c[0], c[1], c[2], c[3], v11_lighting());
 }
 
+static V114_CAMERA: Mutex<Option<crate::streamline::plan::Camera>> = Mutex::new(None);
+pub(crate) fn v114_camera(camera: crate::streamline::plan::Camera) {
+    let c = camera.planes_in_order();
+    if c.depth_inverted() && c.near.is_finite() && c.near > 0.0
+        && c.fov_y.is_finite() && c.fov_y > 0.0 && c.fov_y < std::f32::consts::PI {
+        *V114_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+    }
+}
+fn v114_projection(size: [u32; 2], half: bool) -> [f32; 2] {
+    if crate::host::v114_enabled("light") {
+        let camera = *V114_CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = camera.filter(|c| c.render == size || (half &&
+            c.render[0].abs_diff(size[0].saturating_mul(2)) <= 1 &&
+            c.render[1].abs_diff(size[1].saturating_mul(2)) <= 1)) {
+            crate::host::v114_count(6, 1);
+            return [c.near, (c.fov_y * 0.5).tan()];
+        }
+        crate::host::v114_count(7, 1);
+    }
+    [0.1, 0.45]
+}
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -355,8 +376,17 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0.0; return; }
     cap = max(cap, 0.0);
 #endif
+#ifdef V114_AIR_LOCAL
+    // The current radiance cell is a local bound even when the previous
+    // gather's directional points are stale (e.g. following a camera cut).
+    uint2 cell = min(uint2((float2(at.xy) + 0.5) / float2(w,h) * float2(CX,CY)), uint2(CX-1,CY-1));
+    float local_now = max(dot(cells[cell.y * CX + cell.x].rgb, LUMA), 0.0);
+    float limit = air * lerp(local_now, max(local_now, dot(cells[CELLS].rgb, LUMA)), far * far);
+    if (isnan(limit) || isinf(limit)) return;
+    cap = min(cap, max(limit, 0.0));
+#endif
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap && has > 0.0) scattered[at] = c * (cap / has);
 }
 #endif
 
@@ -374,6 +404,14 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+#ifdef V114_HALF_REFLECTION
+    // Range check is necessary but not proof that the candidate is depth.
+    // Preserve the title's pixel if the same-size input is not plausible.
+    if (width == w && height == h) {
+        float raw = depth.Load(int3(p,0));
+        if (isnan(raw) || isinf(raw) || raw <= 0.0 || raw > 1.0) return;
+    }
+#endif
     float3 c = seen(p, size);
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
@@ -561,7 +599,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let variant = if v11_lighting() { "#define V11_LOCAL_TRANSPORT 1\n" } else { "" };
-        let code = crate::host::compile(&format!("{variant}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let local = if crate::host::v114_enabled("light") { "#define V114_AIR_LOCAL 1\n" } else { "" };
+        let half = if crate::host::v114_enabled("reflect") { "#define V114_HALF_REFLECTION 1\n" } else { "" };
+        let code = crate::host::compile(&format!("{variant}{local}{half}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -757,7 +797,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
-    let floats = [level, constant, strength, radius, 0.1, 0.45];
+    let [near, tan_y] = if matches!(role, Role::Resolve | Role::Miss) {
+        v114_projection(views.depth_size, role == Role::Miss)
+    } else { [0.1, 0.45] };
+    let floats = [level, constant, strength, radius, near, tan_y];
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
