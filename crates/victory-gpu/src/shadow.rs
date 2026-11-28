@@ -2064,6 +2064,14 @@ static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+// V11: a page that could not be read must not silently count as a
+// completed merge of title writes under a GPU flight.
+static UNREADABLE_UNDER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unreadable_under_stats() -> u64 {
+    UNREADABLE_UNDER.swap(0, Ordering::Relaxed)
+}
+
 fn note_stale(why: usize) {
     STALE_WHY.store(why, Ordering::Relaxed);
 }
@@ -2071,13 +2079,14 @@ fn note_stale(why: usize) {
 /// [`STALE_WHY`] in words (diagnostics).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn stale_why() -> &'static str {
-    const WHY: [&str; 4] = [
+    const WHY: [&str; 5] = [
         "the memory is not watched",
         "the journal does not say what was written",
         "more changed runs than a submission sends up",
         "no snapshot",
+        "a stale title page could not be read",
     ];
-    WHY[STALE_WHY.load(Ordering::Relaxed).min(3)]
+    WHY[STALE_WHY.load(Ordering::Relaxed).min(4)]
 }
 
 /// [`MERGED`], taken.
@@ -3836,6 +3845,7 @@ impl Shadow {
             type Done = Option<Vec<(usize, usize)>>;
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
+            let unreadable = std::sync::atomic::AtomicBool::new(false);
             let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
@@ -3847,7 +3857,11 @@ impl Shadow {
                     // no two pages are the same.
                     let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
                     match runs {
-                        Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
+                        Ok(Some(runs)) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(runs),
+                        Ok(None) => {
+                            unreadable.store(true, Ordering::Relaxed);
+                            UNREADABLE_UNDER.fetch_add(1, Ordering::Relaxed);
+                        }
                         Err(()) => over.store(true, Ordering::Relaxed),
                     }
                 }
@@ -3888,6 +3902,13 @@ impl Shadow {
             }
             if over.into_inner() {
                 note_stale(2);
+                return true;
+            }
+            if unreadable.into_inner() {
+                // The completed pages retain their stamps and uploads.
+                // The unreadable page remains stale; settle and re-query
+                // before allowing another submission to consume this copy.
+                note_stale(4);
                 return true;
             }
         }
