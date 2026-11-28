@@ -1,6 +1,6 @@
-# VIper-NVIDIA · V19
+# VIper-NVIDIA · V20 development candidate
 
-**Experimental Windows compatibility layer for Xbox Series titles, developed for NVIDIA RTX graphics.**
+**Experimental infrastructure candidate — V19 remains the verified source baseline; V20 is not benchmarked or release-ready.**
 
 ![Status](https://img.shields.io/badge/V19-experimental-orange) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue) ![Benchmark](https://img.shields.io/badge/frame%20generation-off-informational)
 
@@ -8,7 +8,7 @@ V19 is the public name for the restored V11.9 renderer. It is our selected devel
 
 [Benchmark evidence](docs/V19-BENCHMARK.md) · [Technical release notes](docs/V19.md) · [Architecture](docs/architecture.md) · [Asset policy](docs/asset-policy.md)
 
-## Current measured status
+## V19 measured status (not V20 results)
 
 | Milestone | Evidence / status |
 | --- | --- |

@@ -1367,7 +1367,7 @@ impl Due {
             again.select_nth_unstable_by(retry_count, |a, b| b.2.cmp(&a.2));
             again.truncate(retry_count);
         }
-        again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        again.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
         again.truncate(retry_count);
         let newest = fresh_count.div_ceil(2);
         let oldest = fresh_count / 2;
@@ -1376,16 +1376,16 @@ impl Due {
         if bounded && fresh_count < fresh.len() {
             if newest > 0 {
                 fresh.select_nth_unstable_by(newest, |a, b| b.2.cmp(&a.2));
-                fresh[..newest].sort_unstable_by(|a, b| b.2.cmp(&a.2));
+                fresh[..newest].sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
             }
             let rest = &mut fresh[newest..];
             if oldest > 0 {
                 rest.select_nth_unstable_by(oldest, |a, b| a.2.cmp(&b.2));
-                rest[..oldest].sort_unstable_by(|a, b| b.2.cmp(&a.2));
+                rest[..oldest].sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
             }
             fresh.truncate(fresh_count);
         } else {
-            fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+            fresh.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
         }
         let (mut new, mut old) = (0, fresh.len());
         let mut new_order = Vec::with_capacity(fresh_count);
@@ -1403,11 +1403,9 @@ impl Due {
         for (i, &(_, index, write, checked)) in again.iter().enumerate() {
             // Put fresh work into the actual prefix, not merely at the end
             // of a selection that the byte/time budget might never reach.
-            if reserve > 0 && i % 3 == 0 {
-                if let Some(slot) = next.next() {
-                    order.push(slot);
-                    known.push(None);
-                }
+            if reserve > 0 && i.is_multiple_of(3) && let Some(slot) = next.next() {
+                order.push(slot);
+                known.push(None);
             }
             order.push((index, write));
             known.push(checked);
@@ -6244,7 +6242,26 @@ mod tests {
                             Some((1, 2, 3, 4, i as u64)))).collect(),
                         fresh: (0..fresh).rev().map(|i| (0, 100 + i as u32, (i * 3 + 2) as u64)).collect(),
                     };
-                    assert_eq!(make().ordered_with(max, true, false), make().ordered_with(max, false, false));
+                    let Due { mut again, mut fresh } = make();
+                    again.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+                    fresh.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+                    let mut expected: Vec<_> = again.iter().map(|a| (a.1, a.2)).collect();
+                    let mut metadata: Vec<_> = again.iter().map(|a| a.3).collect();
+                    let (mut lo, mut hi) = (0, fresh.len());
+                    while lo < hi && expected.len() < max {
+                        expected.push((fresh[lo].1, fresh[lo].2));
+                        lo += 1;
+                        if lo < hi && expected.len() < max {
+                            hi -= 1;
+                            expected.push((fresh[hi].1, fresh[hi].2));
+                        }
+                    }
+                    expected.truncate(max);
+                    metadata.resize(expected.len(), None);
+                    let selected_fresh = expected.len().saturating_sub(again.len());
+                    let reference = (expected, metadata, selected_fresh);
+                    assert_eq!(make().ordered_with(max, true, false), reference);
+                    assert_eq!(make().ordered_with(max, false, false), reference);
                 }
             }
         }
