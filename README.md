@@ -2,11 +2,19 @@
 
 **Experimental infrastructure candidate — V19 remains the verified source baseline; V20 is not benchmarked or release-ready.**
 
-![Status](https://img.shields.io/badge/V19-experimental-orange) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue) ![Benchmark](https://img.shields.io/badge/frame%20generation-off-informational)
+![Status](https://img.shields.io/badge/V20-experimental-orange) ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue) ![Benchmark](https://img.shields.io/badge/frame%20generation-off-informational)
 
 V19 is the public name for the restored V11.9 renderer. It is our selected development baseline: real in-game rendering, conservative geometry handling, and measurable improvements to memory transfer and image stability. It is **not** a new renderer beyond V11.9, a native PC port, or a claim of console-quality rendering.
 
 [Benchmark evidence](docs/V19-BENCHMARK.md) · [Technical release notes](docs/V19.md) · [Architecture](docs/architecture.md) · [Asset policy](docs/asset-policy.md)
+
+## Project mission
+
+VIper-NVIDIA pursues a correctness-first, hardware-native graphics compatibility architecture for NVIDIA GPUs. Prefer native hardware execution where equivalent semantics can be proven; retain conservative fallbacks where they cannot.
+
+Our priorities are efficient resource ownership, accurate shader execution, native DXR research, bounded streaming and asynchronous scheduling. Performance milestones count genuinely rendered frames only, with render and output resolution disclosed. Frame generation is excluded. Each subsystem must be independently instrumented, tested and reversible.
+
+Development proceeds using public API documentation, appropriately licensed references and independently authored synthetic fixtures. See the [V20 engineering roadmap](docs/V20.md). These objectives are not claims of implemented functionality.
 
 ## V19 measured status (not V20 results)
 
@@ -61,7 +69,7 @@ V19 remains the stable comparison baseline on the main branch. This candidate co
 
 ## Quality priorities
 
-Our target is repeatable 30 rendered FPS with accurate geometry, lighting, shadows, reflections and texture detail. Menu FPS and generated frames do not count toward that target. Remaining work includes native BVH integrity, unresolved shaders, texture residency, material and temporal correctness, and CPU/GPU ownership costs.
+Our target is repeatable 30 rendered FPS with accurate geometry, lighting, shadows, reflections and texture detail across interior-like and dense exterior-like workloads. Menu FPS and generated frames do not count toward that target. Native DXR, resource generation tracking, shader semantics, residency and temporal correctness are research objectives, not completed features.
 
 We reverted V12.0 and V12.1 after regressions; their commits remain available in history. Future experiments should be independently gated, benchmarked on identical scenes and validated before replacing V19.
 
@@ -69,6 +77,7 @@ We reverted V12.0 and V12.1 after regressions; their commits remain available in
 
 | Document | Purpose |
 | --- | --- |
+| [V20 roadmap](docs/V20.md) | Native execution strategy, validation gates and candidate status |
 | [V19 benchmark](docs/V19-BENCHMARK.md) | Source identity, sample evidence, comparison and limitations |
 | [V19 technical notes](docs/V19.md) | Workstreams, configuration, diagnostics and fallback |
 | [Architecture](docs/architecture.md) | Loader, HLE, shader translator and D3D12 backend |
