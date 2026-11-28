@@ -530,7 +530,7 @@ fn bury(finished: u64) {
     RETIRE_PROFILE[0].fetch_add(done.len() as u64, Ordering::Relaxed);
     RETIRE_PROFILE[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     let dropping = std::time::Instant::now();
-    drop(done);
+    release_retired(done);
     RETIRE_PROFILE[2].fetch_add(dropping.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
@@ -538,9 +538,68 @@ fn bury(finished: u64) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-// V11: count, extraction us, synchronous destruction us, relay bury us,
+// V11: count, extraction us, inline disposal/dispatch us, relay bury us,
 // relay message us. These counters are independent of the legacy REST timer.
 static RETIRE_PROFILE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+// Accepted resources, inline fallback resources, worker resources, worker us.
+static RETIRE_WORK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const RETIRE_BATCH: usize = 1024;
+
+fn retirement_worker() -> Option<&'static std::sync::mpsc::SyncSender<Vec<Retired>>> {
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<Retired>>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        if std::env::var_os("VICTORY_V11_ASYNC_RETIRE").is_none_or(|v| v != "1") {
+            return None;
+        }
+        // At most two queued batches and one in the worker. Never wait
+        // for the worker while holding a submission or retirement lock.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Retired>>(2);
+        std::thread::Builder::new().name("victory-retire".into()).spawn(move || {
+            while let Ok(batch) = rx.recv() {
+                let n = batch.len() as u64;
+                let began = std::time::Instant::now();
+                drop(batch);
+                RETIRE_WORK[2].fetch_add(n, Ordering::Relaxed);
+                RETIRE_WORK[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }).ok().map(|_| tx)
+    }).as_ref()
+}
+
+fn dispatch_retired(tx: &std::sync::mpsc::SyncSender<Vec<Retired>>, batch: &mut Vec<Retired>) {
+    if batch.is_empty() { return; }
+    let n = batch.len() as u64;
+    match tx.try_send(std::mem::take(batch)) {
+        Ok(()) => { RETIRE_WORK[0].fetch_add(n, Ordering::Relaxed); }
+        Err(std::sync::mpsc::TrySendError::Full(held) | std::sync::mpsc::TrySendError::Disconnected(held)) => {
+            RETIRE_WORK[1].fetch_add(n, Ordering::Relaxed);
+            drop(held);
+        }
+    }
+}
+
+// Only explicit, free-threaded D3D12 resource references are eligible.
+// Generic wrapper destructors stay on the original thread. All entries
+// have already passed the original completion/lag gate in bury().
+fn release_retired(done: Vec<(u64, Retired)>) {
+    let Some(tx) = retirement_worker().filter(|_| !crate::residency::pressured()) else {
+        drop(done);
+        return;
+    };
+    let mut batch = Vec::new();
+    for (_, item) in done {
+        match item {
+            resource @ Retired::Resource(_) => {
+                batch.push(resource);
+                if batch.len() >= RETIRE_BATCH {
+                    dispatch_retired(tx, &mut batch);
+                }
+            }
+            other => drop(other),
+        }
+    }
+    dispatch_retired(tx, &mut batch);
+}
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
@@ -3834,8 +3893,15 @@ fn late_line(frames: f64) {
     }
     let p = std::array::from_fn::<_, 5, _>(|i| RETIRE_PROFILE[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "V11 retirement per frame: {:.1} objects, {:.3} ms extracting, {:.3} ms synchronous destruction, {:.3} ms relay bury, {:.3} ms relay debug messages",
+        "V11 retirement per frame: {:.1} objects, {:.3} ms extracting, {:.3} ms inline disposal/dispatch, {:.3} ms relay bury, {:.3} ms relay debug messages",
         p[0], p[1]/1000.0, p[2]/1000.0, p[3]/1000.0, p[4]/1000.0
+    );
+    let w = std::array::from_fn::<_, 4, _>(|i| RETIRE_WORK[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "V11 retirement worker per frame: {:.1} queued, {:.1} inline fallback, {:.1} worker released, {:.3} ms worker destruction; requested={}, pressure={}",
+        w[0], w[1], w[2], w[3]/1000.0,
+        std::env::var_os("VICTORY_V11_ASYNC_RETIRE").is_some_and(|v| v == "1"),
+        crate::residency::pressured()
     );
     crate::land::log(frames);
     if place::on() {
