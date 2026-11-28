@@ -1673,6 +1673,46 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     wide(jobs);
 }
 
+/// V10.2: claim several independent refreshes at once in large batches.
+/// Small batches and other users of wide_each retain the original scheduler.
+/// No refresh, dirty check, or synchronization boundary is removed.
+pub(crate) fn wide_refresh_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let chunk = *CHUNK.get_or_init(|| {
+        std::env::var("VICTORY_REFRESH_CHUNK").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(8).clamp(1, 32)
+    });
+    wide_refresh_each_with(n, if n >= 512 { chunk } else { 1 }, work);
+}
+
+fn wide_refresh_each_with(n: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if chunk == 1 {
+        wide_each(n, work);
+        return;
+    }
+    wide_each(n.div_ceil(chunk), move |i| {
+        let start = i * chunk;
+        for at in start..start.saturating_add(chunk).min(n) {
+            work(at);
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn chunked_refresh_visits_every_index_once() {
+    for n in [0usize, 1, 7, 8, 9, 511, 512, 513, 9416] {
+        for chunk in [1usize, 4, 8, 16, 32] {
+            let counts = Arc::new((0..n).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect::<Vec<_>>());
+            let out = counts.clone();
+            wide_refresh_each_with(n, chunk, move |i| {
+                out[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(counts.iter().all(|v| v.load(Ordering::Relaxed) == 1), "n={n}, chunk={chunk}");
+        }
+    }
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
