@@ -6,13 +6,13 @@ VIper V10 builds on VIctory-NVIDIA and its foxhound lineage. Our goal is measura
 
 ## Development status
 
-V10.0 is a pinned upstream performance baseline, not a completed renderer rewrite. The earlier VIper V9.2d experiments remain separate; their changes have not yet been merged here.
+V10.1 retains the pinned V10.0 renderer and enables writeback of large write-combined GPU buffers by default in the script launcher (`VICTORY_WC_NO_BACK=0`). One hardware test reported restored faces and 9–20 rendered FPS without DLSS or frame generation; repeat testing and readback-cost analysis are pending. The earlier VIper V9.2d experiments remain separate; their changes have not yet been merged here.
 
 | Workstream | Status |
 | --- | --- |
-| Performance baseline | Benchmark protocol ready; hardware results pending |
+| Performance baseline | Initial hardware run completed; controlled comparison pending |
 | Descriptor and memory transfer improvements | Upstream implementations under evaluation |
-| Depth, facial geometry and lighting | Correctness comparison pending |
+| Depth, facial geometry and lighting | Faces visible in initial readback test; depth and lighting comparison ongoing |
 | Wave64 translation | Existing experimental work separate; unresolved shaders remain |
 | DLSS and frame generation | Inherited upstream capabilities; not independently benchmarked |
 
