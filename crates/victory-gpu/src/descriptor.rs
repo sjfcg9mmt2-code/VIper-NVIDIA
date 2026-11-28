@@ -476,7 +476,15 @@ pub(crate) fn sync_heaps() {
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
+        // Keep the same write-watch query, but never schedule record scans
+        // for slots that cannot have a host counterpart. This includes the
+        // capped heap tail and the host's reserved per-draw table slots.
+        let scan_end = end.min(start + u64::from(mirrored_count) * step) as usize;
         for (range_from, range_end) in taken {
+            let range_end = range_end.min(scan_end);
+            if range_from >= range_end {
+                continue;
+            }
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
