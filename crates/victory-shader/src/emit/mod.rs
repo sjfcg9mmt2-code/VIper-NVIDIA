@@ -154,29 +154,6 @@ pub fn loop_limit() -> u32 {
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
-// V12.1 translator experiments are independent cache-keyed switches.
-static V121_TRANSLATION: [std::sync::atomic::AtomicU64; 8] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
-pub(crate) fn v121_gradients() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_V121_GRADIENTS").is_some_and(|v|v=="1"))
-}
-pub(crate) fn v121_quads() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_V121_QUADS").is_some_and(|v|v=="1"))
-}
-pub(crate) fn v121_finite() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_V121_FINITE").is_some_and(|v|v=="1"))
-}
-pub(crate) fn v121_note(i:usize) {
-    V121_TRANSLATION[i].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-}
-/// Counts emitted instruction sites, not executed pixels or cache hits.
-pub fn v121_translation_counts() -> [u64;8] {
-    V121_TRANSLATION.each_ref().map(|a|a.swap(0,std::sync::atomic::Ordering::Relaxed))
-}
-
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))

@@ -322,8 +322,6 @@ struct Lower<'a> {
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n.
     console_lanes: bool,
-    // Original dimensions when an independent compute group is flattened.
-    v121_rows: Option<[u32;3]>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
@@ -1645,7 +1643,6 @@ impl<'a> Lower<'a> {
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
         let mut console_lanes = false;
-        let mut v121_rows=None;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
@@ -1808,17 +1805,6 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
-            // Upstream #1237/#2997: console lane quads are consecutive
-            // flat threads, not host 2x2 tiles. Restrict this first port
-            // to independent non-LDS groups; preserve existing relabeling
-            // and every group synchronization path.
-            if super::v121_gradients() && !console_lanes && s.lds_dwords==0
-                && group%4==0 && cs.threads[1]*cs.threads[2]>1
-                && insts().any(|i|matches!(i.name(),"image_sample"|"image_sample_cl"|"image_sample_b"|"image_sample_b_cl")) {
-                v121_rows=Some(cs.threads);
-                s.threads=Some([group,1,1]);
-                super::v121_note(0);
-            }
         }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
@@ -1966,7 +1952,6 @@ impl<'a> Lower<'a> {
             writes_uavs,
             src0: None,
             console_lanes,
-            v121_rows,
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -4145,14 +4130,6 @@ impl<'a> Lower<'a> {
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
     /// drivers (such as NVIDIA) do not fold `fcmp uno` away under fast-math.
-    // Bitwise NaN scrub at float colour/image writes only. Preserve all
-    // finite values, infinities, integer exports and native depth exports.
-    fn v121_scrub(&mut self, f: V) -> V {
-        let bad=self.is_nan_f32(f);
-        let zero=self.s.m.f32(0);
-        self.s.m.select(self.cur,bad,zero,f)
-    }
-
     fn is_nan_f32(&mut self, f: V) -> V {
         let c = self.cur;
         let bits = self.as_int(f);
@@ -5067,16 +5044,6 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
-        if let Some([x,y,_])=self.v121_rows {
-            let e=self.s.entry;
-            let f=self.s.op(e,"flattenedThreadIdInGroup.i32",Attr::ReadNone,self.s.t.i32,96,&[]);
-            let (xk,yk,xy)=(self.s.m.i32(x),self.s.m.i32(y),self.s.m.i32(x*y));
-            return Val::I32(match c {
-                0=>self.s.m.bin(e,Bin::URem,f,xk),
-                1=>{let t=self.s.m.bin(e,Bin::UDiv,f,xk);self.s.m.bin(e,Bin::URem,t,yk)}
-                _=>self.s.m.bin(e,Bin::UDiv,f,xy),
-            });
-        }
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
@@ -5389,27 +5356,6 @@ impl<'a> Lower<'a> {
         (self.s.m.select(c, any, at, first), any)
     }
 
-    // Return whether a physical host lane is present at this instruction.
-    // Never use a value read from a lane which left through a real branch.
-    fn v121_active_lane(&mut self,lane:V,guard:Option<V>)->V {
-        let c=self.cur;
-        let i32t=self.s.t.i32;
-        self.s.flags|=flags::WAVE_OPS;
-        let four=self.s.m.named_struct("dx.types.fouri32",vec![i32t;4]);
-        let active=guard.unwrap_or_else(||self.s.m.bool(true));
-        let ballot=self.s.op(c,"waveActiveBallot",Attr::NoUnwind,four,116,&[active]);
-        let lo=self.s.m.extract(c,ballot,0);
-        let hi=self.s.m.extract(c,ballot,1);
-        let k32=self.s.m.i32(32);let k31=self.s.m.i32(31);
-        let high=self.s.m.cmp(c,pred::IUGE,lane,k32);
-        let word=self.s.m.select(c,high,hi,lo);
-        let bit=self.s.m.bin(c,Bin::And,lane,k31);
-        let shifted=self.s.m.bin(c,Bin::LShr,word,bit);
-        let one=self.s.m.i32(1);let zero=self.s.m.i32(0);
-        let hit=self.s.m.bin(c,Bin::And,shifted,one);
-        self.s.m.cmp(c,pred::NE,hit,zero)
-    }
-
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -5547,15 +5493,7 @@ impl<'a> Lower<'a> {
                 }
                 None => x,
             };
-            let r=if super::v121_quads() {
-                let live=self.v121_active_lane(src,guard);
-                let me=self.lane_index();
-                let safe=self.s.m.select(c,live,src,me);
-                let r=self.read_lane(x,safe);
-                let z=self.s.m.i32(0);
-                super::v121_note(3);
-                self.s.m.select(c,live,r,z)
-            } else {self.read_lane(x,src)};
+            let r = self.read_lane(x, src);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -11293,37 +11231,6 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
-    fn v121_quad_gradients(&mut self,cs:&[V],spatial:usize,undef:V,guard:Option<V>)->[V;6] {
-        let c=self.cur;
-        let lane=self.lane_index();
-        let mask=self.s.m.i32(!3u32);
-        let base=self.s.m.bin(c,Bin::And,lane,mask);
-        let one=self.s.m.i32(1);let two=self.s.m.i32(2);
-        let right=self.s.m.bin(c,Bin::Or,base,one);
-        let down=self.s.m.bin(c,Bin::Or,base,two);
-        let a=self.v121_active_lane(base,guard);
-        let b=self.v121_active_lane(right,guard);
-        let d=self.v121_active_lane(down,guard);
-        let ab=self.s.m.bin(c,Bin::And,a,b);
-        let good=self.s.m.bin(c,Bin::And,ab,d);
-        let zero=self.s.m.f32(0);
-        let mut g=[undef;6];
-        for k in 0..spatial.min(3) {
-            let bits=self.as_int(cs[k]);
-            // Substitute this active lane when the complete quad is absent;
-            // then select zero derivatives. Never read an inactive source.
-            let l0=self.s.m.select(c,good,base,lane);
-            let l1=self.s.m.select(c,good,right,lane);
-            let l2=self.s.m.select(c,good,down,lane);
-            let x0=self.read_lane(bits,l0);let x1=self.read_lane(bits,l1);let x2=self.read_lane(bits,l2);
-            let x0=self.as_float(x0);let x1=self.as_float(x1);let x2=self.as_float(x2);
-            let dx=self.s.m.bin(c,Bin::Sub,x1,x0);let dy=self.s.m.bin(c,Bin::Sub,x2,x0);
-            g[k]=self.s.m.select(c,good,dx,zero);
-            g[3+k]=self.s.m.select(c,good,dy,zero);
-        }
-        g
-    }
-
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -11575,13 +11482,6 @@ impl<'a> Lower<'a> {
                 } else {
                     self.float_of(v)?
                 });
-            }
-            if super::v121_finite() {
-                // The existing textureStore.f32 lowering uses float values
-                // even for some typeless resources. Only scrub where the
-                // descriptor unambiguously declares a float format below.
-                // Leave image stores unchanged pending format provenance.
-                super::v121_note(5);
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
@@ -11859,19 +11759,8 @@ impl<'a> Lower<'a> {
                 // shows the wrong mip.
                 60 if !self.s.pixel => {
                     args.extend(&os);
-                    if super::v121_gradients() && self.s.mesh.is_none()
-                        && self.s.threads.is_some_and(|t| t[1]==1 && t[2]==1 && t[0]%4==0)
-                        && kind!=5 && !offset_word {
-                        let g=self.v121_quad_gradients(&cs,spatial,fu,guard);
-                        args.extend(g);
-                        args.push(clamp);
-                        super::v121_note(1);
-                        call_sample(self,"sampleGrad.f32",63,&args,&mut gathered)
-                    } else {
-                        if super::v121_gradients(){super::v121_note(2);}
-                        args.push(self.s.m.f32(0));
-                        call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
-                    }
+                    args.push(self.s.m.f32(0));
+                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                 }
                 60 => {
                     if offset_word {
@@ -11915,23 +11804,9 @@ impl<'a> Lower<'a> {
                         args.extend([bias, clamp]);
                         call_sample(self, "sampleBias.f32", 61, &args, &mut gathered)
                     } else {
-                        if super::v121_gradients() && self.s.mesh.is_none()
-                            && self.s.threads.is_some_and(|t|t[1]==1&&t[2]==1&&t[0]%4==0)
-                            && kind!=5 && !offset_word {
-                            let mut g=self.v121_quad_gradients(&cs,spatial,fu,guard);
-                            let scale=self.unary(21,bias); // exp2
-                            for x in g.iter_mut().filter(|x|**x!=fu) {
-                                *x=self.s.m.bin(c,Bin::Mul,*x,scale);
-                            }
-                            args.extend(g);
-                            args.push(clamp);
-                            super::v121_note(6);
-                            call_sample(self,"sampleGrad.f32",63,&args,&mut gathered)
-                        } else {
-                            if super::v121_gradients(){super::v121_note(2);}
-                            args.push(bias);
-                            call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
-                        }
+                        // As above: the bias is the level.
+                        args.push(bias);
+                        call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
                 63 if kind == 5 => {
@@ -13025,10 +12900,6 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            let x=if super::v121_finite() && self.s.pixel && matches!(e.target,Target::Color(_)) && suffix==".f32" {
-                super::v121_note(4);
-                self.v121_scrub(x)
-            } else {x};
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

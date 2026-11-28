@@ -334,31 +334,14 @@ pub(crate) fn builder_runs() -> bool {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    let recovery=crate::host::v121_enabled("rt");
-    if crate::frame::current()<b.rests {
-        if recovery {crate::host::v121_count(2,1);}
+    if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
         return false;
-    }
-    if b.pipelines.is_empty(){return false;}
-    if b.off==b.pipelines.len() {
-        if !recovery{return false;}
-        // A transient not-ready pipeline must not permanently turn the
-        // entire builder off. Retry at bounded intervals, never run part
-        // of the builder. Failure leaves the old gating intact.
-        static RETRY:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-        let frame=crate::frame::current();
-        let next=RETRY.load(std::sync::atomic::Ordering::Relaxed);
-        if frame<next{return false;}
-        RETRY.store(frame.saturating_add(120),std::sync::atomic::Ordering::Relaxed);
-        crate::host::v121_count(5,1);
     }
     if b.whole {
         return true;
     }
-    if recovery {crate::host::v121_count(0,1);}
     let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
     if !missing.is_empty() {
-        if recovery {crate::host::v121_count(1,1);}
         b.off = b.pipelines.len();
         tracing::warn!(
             missing = missing.len(),
@@ -417,12 +400,9 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
         return true;
     };
     code.iter().any(|i| {
-        let raw=matches!(i.encoding, Encoding::Flat | Encoding::Global)
+        matches!(i.encoding, Encoding::Flat | Encoding::Global)
             && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"));
-        // An indirect call/jump is not a proof of read-only memory.
-        raw || (crate::host::v121_enabled("writes") && matches!(i.encoding,Encoding::Sop1)
-            && i.name().is_none_or(|n|matches!(n,"s_setpc_b64"|"s_swappc_b64")))
+                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
     })
 }
 
