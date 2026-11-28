@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('baseline','readback','depth')][string]$Mode = 'readback'
 )
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Executable not found." }
 $repo = Split-Path $PSScriptRoot -Parent
 $menu = Join-Path $repo 'victory-settings.txt'
