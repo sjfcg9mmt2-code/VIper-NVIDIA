@@ -118,6 +118,28 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+// Keep only non-dominated original ranges. Starts and ends are then both
+// strictly increasing, so a containment query needs one binary search.
+// Do not join adjacent/overlapping ranges: an answer must still fit within
+// one actual kernel asking, exactly as the previous linear scan required.
+fn index_ahead(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut furthest = None;
+    ranges.retain(|&(_, end)| {
+        if furthest.is_some_and(|last| last >= end) {
+            false
+        } else {
+            furthest = Some(end);
+            true
+        }
+    });
+}
+
+fn ahead_contains(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let at = ranges.partition_point(|&(start, _)| start <= first);
+    at != 0 && last <= ranges[at - 1].1
+}
+
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
@@ -362,6 +384,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
+    index_ahead(&mut asked);
     j.ahead = asked;
     let now = j.ahead_asked;
     for (page, parts) in written {
@@ -587,6 +610,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         j.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
+    index_ahead(&mut ahead);
     j.ahead = ahead;
 }
 
@@ -660,9 +684,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_contains(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -681,7 +703,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -765,7 +787,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3242,6 +3264,27 @@ pub(crate) mod test_books {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn indexed_ahead_preserves_original_containment() {
+        let cases = [
+            vec![],
+            vec![(2, 5), (5, 8)],
+            vec![(8, 12), (1, 9), (3, 7), (1, 4), (8, 12), (13, 15)],
+            (0..256).map(|i| ((i * 37) % 64, (i * 37) % 64 + (i * 17) % 32 + 1)).collect(),
+        ];
+        for original in cases {
+            let mut indexed = original.clone();
+            index_ahead(&mut indexed);
+            for first in 0..100 {
+                for last in first..100 {
+                    assert_eq!(ahead_contains(&indexed, first, last),
+                        original.iter().any(|&(a, b)| a <= first && last <= b),
+                        "{first}..{last}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
