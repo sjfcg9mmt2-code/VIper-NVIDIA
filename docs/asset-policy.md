@@ -1,6 +1,6 @@
 # Asset policy (rule #1)
 
-**Nothing from the game is ever stored in this repository.** Everything is
+**Do not store anything from the game in this repository.** Everything is
 built on the user's machine from files the user supplies. The same applies
 to other titles used for testing, and to any other proprietary material.
 
@@ -32,7 +32,7 @@ exactly these tables and they cannot be derived, so they ship with VIctory
 by the project owner's decision (2026-11-23), entered as an exception in
 `xtask/src/policy.rs`. They are part of the format, not our work, and the
 repository's licence does not cover them. Nothing else of this kind is
-accepted.
+accepted. This exception is a technical allowance, not a grant of redistribution rights. Its provenance and rights are unresolved; see [rights review](rights-review.md). Do not add another exception without documented authorization and review.
 
 ## Where data lives
 

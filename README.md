@@ -40,7 +40,7 @@ These are targeted changes and approximations, not a replacement for correct nat
 
 ## Build and test
 
-For Windows developers with a legally obtained, compatible title dump. No game binaries, proprietary assets, or keys are distributed here. V19 is a source baseline, not an independently verified downloadable binary.
+For Windows developers with a legally obtained, compatible title dump. Do not submit or distribute game binaries, proprietary assets, keys, or unauthorized copies. The current tree has one inherited format-table exception with unresolved redistribution provenance; see [rights and provenance review](docs/rights-review.md). No legal clearance is claimed. V19 is a source baseline, not an independently verified downloadable binary.
 
 Prerequisites: Git, Rust via rustup (the repository pins 1.98.1 and the Windows MSVC target), Visual Studio C++ Build Tools, recent NVIDIA drivers, SSD and compatible D3D12 runtime. The upstream project recommends at least 32 GB system RAM; our reported test used 16 GB. Other GPU/OS configurations are not independently certified by VIper.
 
@@ -77,6 +77,8 @@ We reverted V12.0 and V12.1 after regressions; their commits remain available in
 ## Reporting and review
 
 Use GitHub Issues with the exact commit, GPU/driver, Windows version, profile, actual render/output sizes, frame-generation state and redacted play/crash logs. Include the scene and test duration. Do not upload game assets, extracted shaders, screenshots or proprietary data; follow the [asset policy](docs/asset-policy.md).
+
+For contributions and rights concerns, see [CONTRIBUTING.md](CONTRIBUTING.md) and the [rights and provenance review](docs/rights-review.md).
 
 ## Credits and license
 
