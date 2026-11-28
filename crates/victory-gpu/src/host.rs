@@ -518,6 +518,7 @@ fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
+    let began = std::time::Instant::now();
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
@@ -526,12 +527,20 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
+    RETIRE_PROFILE[0].fetch_add(done.len() as u64, Ordering::Relaxed);
+    RETIRE_PROFILE[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let dropping = std::time::Instant::now();
     drop(done);
+    RETIRE_PROFILE[2].fetch_add(dropping.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+// V11: count, extraction us, synchronous destruction us, relay bury us,
+// relay message us. These counters are independent of the legacy REST timer.
+static RETIRE_PROFILE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
@@ -3823,6 +3832,11 @@ fn late_line(frames: f64) {
             );
         }
     }
+    let p = std::array::from_fn::<_, 5, _>(|i| RETIRE_PROFILE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "V11 retirement per frame: {:.1} objects, {:.3} ms extracting, {:.3} ms synchronous destruction, {:.3} ms relay bury, {:.3} ms relay debug messages",
+        p[0], p[1]/1000.0, p[2]/1000.0, p[3]/1000.0, p[4]/1000.0
+    );
     crate::land::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -5118,12 +5132,16 @@ impl Host {
                 }
             };
         }
+        let retiring = std::time::Instant::now();
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
             bury(last);
         }
+        RETIRE_PROFILE[3].fetch_add(retiring.elapsed().as_micros() as u64, Ordering::Relaxed);
         stage.next("landing: the rest");
+        let logging = std::time::Instant::now();
         self.log_messages();
+        RETIRE_PROFILE[4].fetch_add(logging.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::land::spent(crate::land::stat::REST, telling);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
