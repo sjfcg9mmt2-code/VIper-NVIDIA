@@ -67,12 +67,11 @@ We reverted V12.0 and V12.1 after regressions; their commits remain available in
 | --- | --- |
 | [V19 benchmark](docs/V19-BENCHMARK.md) | Source identity, sample evidence, comparison and limitations |
 | [V19 technical notes](docs/V19.md) | Workstreams, configuration, diagnostics and fallback |
-| [V11.9 engineering notes](docs/V11.9.md) | Original implementation record |
-| [Benchmark protocol](docs/viper-v10-baseline.md) | Controlled future A/B tests |
 | [Architecture](docs/architecture.md) | Loader, HLE, shader translator and D3D12 backend |
 | [Ray-tracing notes](docs/fork-ray-tracing.md) | Inherited RT implementation and unresolved risks |
 | [DLSS notes](docs/dlss.md) | Inherited Streamline integration |
-| [Previous README](https://github.com/sjfcg9mmt2-code/VIper-NVIDIA/blob/abc5ce9ce56c20011ec7904c1a86f0749df6827d/README.md) | Complete preserved upstream setup, findings and attribution |
+| [GPU replay](docs/replay.md) | Frame capture/replay for permitted local testing |
+| [Rights review](docs/rights-review.md) | Open provenance concerns and publication rules |
 
 ## Reporting and review
 
@@ -82,6 +81,8 @@ For contributions and rights concerns, see [CONTRIBUTING.md](CONTRIBUTING.md) an
 
 ## Credits and license
 
-VIper is an independent fork, built on [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), [foxhound](https://github.com/readmet3xt-lab/foxhound), [Marvisak's VIctory](https://github.com/Marvisak/VIctory), and contributions across the broader community. Further upstream credits and AI-assisted development attribution are preserved in the [previous README](https://github.com/sjfcg9mmt2-code/VIper-NVIDIA/blob/abc5ce9ce56c20011ec7904c1a86f0749df6827d/README.md#credits) and Git history.
+VIper is an independent fork, built on [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), [foxhound](https://github.com/readmet3xt-lab/foxhound), [Marvisak's VIctory](https://github.com/Marvisak/VIctory), and contributions across the broader community. Additional upstream contributors include [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), [codec-d/cool_fox](https://github.com/codec-d/cool_fox), [DexNom/VIctory](https://github.com/DexNom/VIctory), [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), [FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), [myokex/victory-amd](https://github.com/myokex/victory-amd), Spexivus, joroyt, tightfall, Joshua Odom, Geckomacabre, cxy0072019-sketch and Flyander. XCL (GPL-2.0-only) is credited upstream as a reference, not imported code. Upstream also credits Claude Code for AI-assisted development.
+
+Full original attribution and notices remain in the historical [NVIDIA README](https://github.com/sjfcg9mmt2-code/VIper-NVIDIA/blob/abc5ce9ce56c20011ec7904c1a86f0749df6827d/README.md#credits), [foxhound README](https://github.com/sjfcg9mmt2-code/VIper-NVIDIA/blob/121c53db42cc221b56bb7d9b0a253a150f8aea83/docs/README-foxhound.md#credits) and [fxceless README](https://github.com/sjfcg9mmt2-code/VIper-NVIDIA/blob/121c53db42cc221b56bb7d9b0a253a150f8aea83/docs/README-fxceless.md#credits).
 
 GPL-3.0-or-later; see [LICENSE](LICENSE) and the explicit format-table exception in [asset policy](docs/asset-policy.md). NVIDIA technologies belong to NVIDIA. Not affiliated with NVIDIA, Microsoft, Rockstar Games or Take-Two.
