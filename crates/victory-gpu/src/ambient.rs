@@ -287,8 +287,19 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        uint share_at = SHARES + (at.y * CX + at.x) * 25 + y * 5 + x;
+#ifdef V116_FEEDBACK
+        // once==2 is the first recorded radiance capture. Do not consume
+        // uninitialized history. Consume each estimate only once; a sky
+        // pixel or skipped resolve must not reuse a stale share next time.
+        float4 share = float4(1.0, 0.0, 0.0, 0.0);
+        if (once == 1.0) share = cells[share_at];
+        sum += share.y > 0.0 ? c * saturate(share.x) : c;
+        cells[share_at] = float4(1.0, 0.0, 0.0, 0.0);
+#else
+        float4 share = cells[share_at];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+#endif
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
@@ -299,7 +310,11 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
+#ifdef V116_FEEDBACK
+    cells[CELLS] = float4(once != 2.0 && was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+#else
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+#endif
 }
 #endif
 
@@ -625,7 +640,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         let local = if crate::host::v114_enabled("light") { "#define V114_AIR_LOCAL 1\n" } else { "" };
         let half = if crate::host::v114_enabled("reflect") { "#define V114_HALF_REFLECTION 1\n" } else { "" };
         let light = if crate::host::v115_enabled("light") { "#define V115_LOCAL_ENERGY 1\n" } else { "" };
-        let code = crate::host::compile(&format!("{variant}{local}{half}{light}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let feedback = if crate::host::v116_enabled("light") { "#define V116_FEEDBACK 1\n" } else { "" };
+        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -834,7 +850,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
-    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    let feedback = crate::host::v116_enabled("light");
+    let first_history = feedback && role == Role::Radiance && !KEPT.load(Ordering::Relaxed);
+    words[11] = if first_history { 2.0f32 } else if feedback || once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -854,6 +872,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
+                if feedback {
+                    crate::host::v116_count(13, 1);
+                    if first_history { crate::host::v116_count(14, 1); }
+                }
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
@@ -865,6 +887,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, 20, 45, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if feedback { crate::host::v116_count(15, 1); }
                 if crate::host::v115_enabled("light") {
                     crate::host::v115_count(11, 1);
                     crate::host::v115_count(13, 1);

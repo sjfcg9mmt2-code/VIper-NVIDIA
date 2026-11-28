@@ -994,6 +994,9 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 /// owns the swap chain, or the upgrade fails.
 pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     let (Some(plan), Some(sl)) = (PLAN.get(), SL.get()) else { return swap_chain };
+    if crate::host::v116_enabled("present") {
+        PRESENT_HOOKED.store(false, Release);
+    }
     if !plan.asked.present_hook || !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
         return swap_chain;
     }
@@ -1013,6 +1016,15 @@ pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     // SAFETY: the proxy's one reference, now ours; it implements the swap
     // chain interfaces up to IDXGISwapChain4 and holds the swap chain.
     unsafe { IDXGISwapChain3::from_raw(raw) }
+}
+
+pub(crate) fn v116_present_result(success: bool) {
+    if !crate::host::v116_enabled("present") { return; }
+    if PRESENT_HOOKED.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
+        crate::host::v116_count(if success { 4 } else { 5 }, 1);
+    } else {
+        crate::host::v116_count(6, 1);
+    }
 }
 
 fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {

@@ -486,6 +486,11 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+// Only trace the observed reflection candidate. Resource identity is a
+// diagnostic hint, never authorization to use a texture as depth.
+static V116_REF_RESOURCE: AtomicU64 = AtomicU64::new(0);
+static V116_ALIAS: std::sync::Mutex<Vec<(u64,u64)>> = std::sync::Mutex::new(Vec::new());
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -3283,9 +3288,25 @@ impl State {
                     outcome(slot_outcome::UNCHANGED);
                     tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                        None if crate::host::v116_enabled("texture")
+                            && V116_ALIAS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(at,len)) => {
+                            // Known repeatedly aliased memory remains sampled
+                            // under the existing texture pass budget.
+                            crate::host::v116_count(17, 1);
+                            Told::Recheck(frame + 8, (at, len), print, looks, uploaded)
+                        }
                         None => Told::Done(None),
                     });
                     continue;
+                }
+                if crate::host::v116_enabled("texture")
+                    && !crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize).is_empty() {
+                    crate::host::v116_count(16, 1);
+                    let mut seen = V116_ALIAS.lock().unwrap_or_else(|e| e.into_inner());
+                    if !seen.contains(&(at,len)) {
+                        if seen.len() < 256 { seen.push((at,len)); }
+                        else { crate::host::v116_count(18, 1); }
+                    }
                 }
                 if recheck_soon() {
                     again_in = 1;
@@ -3767,6 +3788,31 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if crate::host::v116_enabled("reflect") {
+            let target = V116_REF_RESOURCE.load(Ordering::Relaxed);
+            if target != 0 {
+                if let Some(t) = p.stages.first().map(|s| s.translated()) {
+                    for u in t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
+                        let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else { continue; };
+                        let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else { continue; };
+                        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                        if let View::Unordered(resource, ..) = view {
+                            if resource as u64 != target { continue; }
+                            crate::host::v116_count(11, 1);
+                            static WRITERS: std::sync::Mutex<Vec<(String,u8,u32)>> = std::sync::Mutex::new(Vec::new());
+                            let key = (p.name.clone(), u.slot, u.table_offset_dwords);
+                            let mut seen = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+                            if seen.len() < 32 && !seen.contains(&key) {
+                                seen.push(key);
+                                crate::host::v116_count(12, 1);
+                                tracing::info!(program=%p.name, resource=target, slot=u.slot, offset=u.table_offset_dwords,
+                                    "V11.6 reflection candidate bound as UAV by compute dispatch (not proof of a depth write)");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3984,6 +4030,17 @@ impl State {
             if of.Format.0 == 26 && d.Format.0 == 41
                 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                 && (d.Width, d.Height) == (of.Width, of.Height) {
+                if crate::host::v116_enabled("reflect") {
+                    if let Some(Root::Table(table)) = self.roots_ref(true).get(1) {
+                        if let Some(view) = crate::descriptor::view(table + 96 * 4) {
+                            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                            if let View::Shader(resource, _) = view {
+                                V116_REF_RESOURCE.store(resource as u64, Ordering::Relaxed);
+                                crate::host::v116_count(10, 1);
+                            }
+                        }
+                    }
+                }
                 if crate::host::v115_enabled("reflect") {
                     crate::host::v115_count(8, 1);
                     let depth_flag = (d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;

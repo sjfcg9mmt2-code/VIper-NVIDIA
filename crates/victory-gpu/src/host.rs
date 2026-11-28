@@ -3362,6 +3362,34 @@ fn v115_log(frames: f64) {
     tracing::info!("V11.5 temporal per frame: exposure skipped by auto flag {:.2}, optional inputs rejected by size/type {:.2}, reactive disabled by config {:.2}, native masks both absent {:.2}, reset requests {:.2}, supplied optional inputs tagged {:.2}; enabled={}", c[14], c[15], c[16], c[17], c[18], c[19], v115_enabled("temporal"));
 }
 
+// V11.6 independent experiments. All previous strict ownership checks remain.
+static V116: [std::sync::atomic::AtomicU64; 23] = [const { std::sync::atomic::AtomicU64::new(0) }; 23];
+pub(crate) fn v116_enabled(which: &str) -> bool {
+    static FLAGS: [OnceLock<bool>; 7] = [const { OnceLock::new() }; 7];
+    let (i, key) = match which {
+        "ownership" => (0, "VICTORY_V116_OWNERSHIP"),
+        "present" => (1, "VICTORY_V116_PRESENT"),
+        "shadow" => (2, "VICTORY_V116_SHADOW"),
+        "reflect" => (3, "VICTORY_V116_REFLECT"),
+        "light" => (4, "VICTORY_V116_LIGHT"),
+        "texture" => (5, "VICTORY_V116_TEXTURE"),
+        "descriptor" => (6, "VICTORY_V116_DESCRIPTOR"),
+        _ => return false,
+    };
+    *FLAGS[i].get_or_init(|| std::env::var_os(key).is_some_and(|v| v == "1"))
+}
+pub(crate) fn v116_count(i: usize, n: u64) { V116[i].fetch_add(n, Ordering::Relaxed); }
+fn v116_log(frames: f64) {
+    let c = V116.each_ref().map(|x| x.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("V11.6 ownership per frame: conflicts {:.2}, grouped checks {:.2}, conflict MiB {:.3}, wait ms {:.3}; enabled={}",c[0],c[1],c[2]/1048576.0,c[3]/1000.0,v116_enabled("ownership"));
+    tracing::info!("V11.6 present per frame: successful proxy presents {:.2}, failed proxy presents {:.2}, native presents {:.2}; enabled={}",c[4],c[5],c[6],v116_enabled("present"));
+    tracing::info!("V11.6 shadow per frame: raw dynamic descriptions {:.2}, new field combinations {:.2}, bounded combinations omitted {:.2}; enabled={}",c[7],c[8],c[9],v116_enabled("shadow"));
+    tracing::info!("V11.6 reflection per frame: candidate observations {:.2}, compute writer bindings {:.2}, new writer signatures {:.2}; enabled={}",c[10],c[11],c[12],v116_enabled("reflect"));
+    tracing::info!("V11.6 lighting per frame: feedback-aware gathers {:.2}, first-history initialization {:.2}, diffuse resolves {:.2}; enabled={}",c[13],c[14],c[15],v116_enabled("light"));
+    tracing::info!("V11.6 texture per frame: changed alias observations {:.2}, alias rechecks extended {:.2}, alias registry full {:.2}; enabled={}",c[16],c[17],c[18],v116_enabled("texture"));
+    tracing::info!("V11.6 descriptor per frame: empty dirty rounds skipped {:.2}, page jobs saved {:.2}, mirror jobs saved {:.2}, sync rounds {:.2}; enabled={}",c[19],c[20],c[21],c[22],v116_enabled("descriptor"));
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -4059,6 +4087,7 @@ fn late_line(frames: f64) {
     v113_log(frames);
     v114_log(frames);
     v115_log(frames);
+    v116_log(frames);
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
@@ -5876,7 +5905,27 @@ impl Host {
                 blame_stale(&stale);
                 V113_WAITS[0].fetch_add(1, Ordering::Relaxed);
                 let exact_started = std::time::Instant::now();
-                relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
+                if v116_enabled("ownership") {
+                    // Group exact intervals by the same copy. Never merge
+                    // gaps or bypass a conflict; sample pending anew on every wake.
+                    let mut groups: Vec<(&std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+                    for (shadow, from, to) in &stale {
+                        if let Some((last, intervals)) = groups.last_mut() {
+                            if std::sync::Arc::ptr_eq(*last, shadow) {
+                                intervals.push((*from, *to));
+                                continue;
+                            }
+                        }
+                        groups.push((shadow, vec![(*from, *to)]));
+                    }
+                    v116_count(0, stale.len() as u64);
+                    v116_count(1, groups.len() as u64);
+                    v116_count(2, stale.iter().map(|(_, a, b)| (b-a) as u64).sum());
+                    relay_wait(WHY_STALE, |_| groups.iter().all(|(shadow, intervals)| !shadow.writes_pending_any(intervals)));
+                    v116_count(3, exact_started.elapsed().as_micros() as u64);
+                } else {
+                    relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
+                }
                 if v115_enabled("ownership") {
                     v115_count(2, exact_started.elapsed().as_micros() as u64);
                 }
@@ -10356,7 +10405,8 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let result = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::streamline::v116_present_result(result.is_ok());
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");

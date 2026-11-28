@@ -173,6 +173,21 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     }
     .host();
     let before = desc.Filter.0 as u32;
+    if crate::host::v116_enabled("shadow") {
+        // A nonzero depth-filter enum is not evidence that SampleCmp is used.
+        static SEEN: std::sync::Mutex<Vec<[u32; 8]>> = std::sync::Mutex::new(Vec::new());
+        crate::host::v116_count(7, 1);
+        let key = [words[0], words[1], words[2], words[3], words[4], words[5], words[16], before];
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&key) {
+            if seen.len() < 64 {
+                seen.push(key);
+                crate::host::v116_count(8, 1);
+                tracing::info!(flags=words[0], mag=words[1], min=words[2], mip=words[3], depth_filter=words[4],
+                    reduction=words[5], compare=words[16], host_filter=before, "V11.6 shadow raw sampler fields");
+            } else { crate::host::v116_count(9, 1); }
+        }
+    }
     v115_note(before, false);
     if crate::host::v115_enabled("shadow") && words[4] != 0 {
         V115_CENSUS[10].fetch_add(1, Ordering::Relaxed);

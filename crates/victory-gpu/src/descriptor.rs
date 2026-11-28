@@ -451,7 +451,9 @@ pub(crate) fn sync_heaps() {
     let mut short = 0u64;
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
-    let (pages_a_job, records_a_job) = sync_jobs();
+    let (base_pages, base_records) = sync_jobs();
+    let v116 = crate::host::v116_enabled("descriptor");
+    if v116 { crate::host::v116_count(22, 1); }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -468,6 +470,8 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
+        let records_a_job = if v116 && before.len() >= 4096 { base_records.max(256) } else { base_records };
+        if v116 { crate::host::v116_count(21, (before.len().div_ceil(base_records) - before.len().div_ceil(records_a_job)) as u64); }
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
@@ -504,6 +508,14 @@ pub(crate) fn sync_heaps() {
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).
+        if v116 && parts.is_empty() {
+            // Delayed mirrors have already been processed above. No dirty
+            // slots exist in this heap; avoid the copied-cache lock/allocation.
+            crate::host::v116_count(19, 1);
+            continue;
+        }
+        let pages_a_job = if v116 && parts.len() >= 256 { base_pages.max(8) } else { base_pages };
+        if v116 { crate::host::v116_count(20, (parts.len().div_ceil(base_pages) - parts.len().div_ceil(pages_a_job)) as u64); }
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
@@ -627,6 +639,8 @@ pub(crate) fn sync_heaps() {
             }
         }
         spent[1] += since(began);
+        let records_a_job = if v116 && make.len() >= 4096 { base_records.max(256) } else { base_records };
+        if v116 { crate::host::v116_count(21, (make.len().div_ceil(base_records) - make.len().div_ceil(records_a_job)) as u64); }
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {

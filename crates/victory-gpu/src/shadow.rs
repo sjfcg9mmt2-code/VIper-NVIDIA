@@ -3767,6 +3767,13 @@ impl Shadow {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
+    // A single lock per copy, with the same half-open overlap predicate
+    // as writes_pending_in. No in-flight ownership is weakened.
+    pub(crate) fn writes_pending_any(&self, intervals: &[(usize, usize)]) -> bool {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        intervals.iter().any(|&(from,to)| pending.iter().any(|&(a,e)| a < to && e > from))
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
