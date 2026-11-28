@@ -4020,6 +4020,7 @@ impl State {
             }),
             Role::Radiance | Role::Air => image,
         };
+        let mut limit_only = false;
         let depth = depth.or_else(|| {
             if role != Role::Miss || layer != crate::ambient::MISS_OPAQUE
                 || !crate::host::v114_enabled("reflect")
@@ -4055,6 +4056,20 @@ impl State {
                     // affirmative depth-resource evidence.
                     if !depth_flag {
                         crate::host::v115_count(9, 1);
+                        if crate::host::v117_enabled("reflect") {
+                            crate::host::v117_count(4, 1);
+                            // Use only the exact known opaque miss output;
+                            // the limiter does not sample the ambiguous SRV.
+                            let (native, native_h) = entry(ResourceType::Uav, MISS_LIGHT)?;
+                            if native_h.ptr == image.as_ref()?.1.ptr
+                                && native.Width == 640 && native.Height == 360
+                                && native.Format.0 == 26
+                                && native.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+                                limit_only = true;
+                                crate::host::v117_count(2, 1);
+                                return Some((d,h));
+                            }
+                        }
                         return None;
                     }
                     crate::host::v115_count(10, 1);
@@ -4138,12 +4153,13 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            limit_only,
         });
         if role == Role::Miss {
             crate::host::v113_reflection_note(if ran { 3 } else { 4 });
             if ran {
                 crate::ambient::note_miss(MissNote::Ran(layer));
-                if (seen.Width, seen.Height) == (of.Width, of.Height) {
+                if !limit_only && (seen.Width, seen.Height) == (of.Width, of.Height) {
                     crate::host::v114_count(5, 1);
                 }
             }

@@ -3390,6 +3390,31 @@ fn v116_log(frames: f64) {
     tracing::info!("V11.6 descriptor per frame: empty dirty rounds skipped {:.2}, page jobs saved {:.2}, mirror jobs saved {:.2}, sync rounds {:.2}; enabled={}",c[19],c[20],c[21],c[22],v116_enabled("descriptor"));
 }
 
+// V11.7 independent visual and workload corrections.
+static V117: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+pub(crate) fn v117_enabled(which: &str) -> bool {
+    static FLAGS: [OnceLock<bool>; 5] = [const { OnceLock::new() }; 5];
+    let (i, key) = match which {
+        "sharp" => (0, "VICTORY_V117_SHARP"),
+        "shadow" => (1, "VICTORY_V117_SHADOW"),
+        "reflect" => (2, "VICTORY_V117_REFLECT"),
+        "light" => (3, "VICTORY_V117_LIGHT"),
+        "gather" => (4, "VICTORY_V117_GATHER"),
+        _ => return false,
+    };
+    *FLAGS[i].get_or_init(|| std::env::var_os(key).is_some_and(|v| v == "1"))
+}
+pub(crate) fn v117_count(i: usize, n: u64) { V117[i].fetch_add(n, Ordering::Relaxed); }
+fn v117_log(frames: f64) {
+    let c = V117.each_ref().map(|x| x.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!("V11.7 sharpness per frame: scene composites {:.2}; enabled={}",c[0],v117_enabled("sharp"));
+    tracing::info!("V11.7 shadow per frame: stable indirect-shade resolves {:.2}; enabled={}",c[1],v117_enabled("shadow"));
+    tracing::info!("V11.7 reflection per frame: scoped output candidates {:.2}, energy-limiter passes {:.2}, ambiguous inputs still rejected for reconstruction {:.2}; enabled={}",c[2],c[3],c[4],v117_enabled("reflect"));
+    tracing::info!("V11.7 light per frame: local-air caps {:.2}, diffuse energy guards {:.2}; enabled={}",c[5],c[6],v117_enabled("light"));
+    tracing::info!("V11.7 gather per frame: reduced gathers {:.2}, estimated cell evaluations saved {:.0}, full gathers {:.2}; enabled={}",c[7],c[8],c[9],v117_enabled("gather"));
+    tracing::info!("V11.7 present per frame: composed scenes {:.2}, noncomposed scenes {:.2}",c[10],c[11]);
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -4088,6 +4113,7 @@ fn late_line(frames: f64) {
     v114_log(frames);
     v115_log(frames);
     v116_log(frames);
+    v117_log(frames);
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
@@ -10290,6 +10316,7 @@ impl Host {
             } else {
                 false
             };
+            v117_count(if composed { 10 } else { 11 }, 1);
             if !composed {
                 let mut pre = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {

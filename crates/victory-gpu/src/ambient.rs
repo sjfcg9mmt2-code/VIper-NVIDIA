@@ -337,7 +337,17 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+#ifdef V117_GATHER
+    // One representative of each 2x2 cell block, nearest the receiving
+    // sample's parity. Every block has equal area; no bright-cell ranking.
+    // Fixed spatial pattern, no frame-varying noise.
+    uint2 anchor = min(uint2((float2(at.xy)+0.5)/float2(PX,PY)*float2(CX,CY)),uint2(CX-1,CY-1));
+    for (uint block = 0; block < CELLS/4; block++) {
+        uint bx = block % (CX/2), by = block / (CX/2);
+        uint i = (by*2+(anchor.y&1))*CX + bx*2+(anchor.x&1);
+#else
     for (uint i = 0; i < CELLS; i++) {
+#endif
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
         float3 d = c.xyz - p;
@@ -402,6 +412,16 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float limit = air * lerp(local_now, max(local_now, dot(cells[CELLS].rgb, LUMA)), far * far);
     if (isnan(limit) || isinf(limit)) return;
     cap = min(cap, max(limit, 0.0));
+#endif
+#ifdef V117_LIGHT
+    // Avoid remote windows dominating near/interior fog. Never increase
+    // the native scattering or change its hue.
+    uint2 local_cell = min(uint2((float2(at.xy)+0.5)/float2(w,h)*float2(CX,CY)),uint2(CX-1,CY-1));
+    float local_energy = max(dot(cells[local_cell.y * CX + local_cell.x].rgb,LUMA),0.0);
+    float global_energy = max(dot(cells[CELLS].rgb,LUMA),0.0);
+    float bounded = 0.65 * lerp(local_energy,min(global_energy,2.0*local_energy),far*far);
+    if (isnan(bounded) || isinf(bounded)) return;
+    cap = min(cap,bounded);
 #endif
     float has = dot(c, LUMA);
     if (has > cap && has > 0.0) scattered[at] = c * (cap / has);
@@ -476,6 +496,27 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
+// Native miss output limiter. The half-size auxiliary SRV is NOT read;
+// no assumption about its contents, normals, roughness or depth is made.
+// Only reduce outlier radiance against the local history, preserve hue.
+[RootSignature(RS)]
+[numthreads(8,8,1)]
+void limit_reflection(uint3 at : SV_DispatchThreadID) {
+    uint w,h;
+    reflected.GetDimensions(w,h);
+    if (at.x>=w || at.y>=h) return;
+    float3 c = reflected[at.xy];
+    if (any(isnan(c)) || any(isinf(c))) { reflected[at.xy]=0.0; return; }
+    uint2 q = min(uint2((float2(at.xy)+0.5)/float2(w,h)*float2(CX,CY)),uint2(CX-1,CY-1));
+    float local_energy = dot(max(cells[q.y*CX+q.x].rgb,0.0),LUMA);
+    float global_energy = dot(max(cells[CELLS].rgb,0.0),LUMA);
+    if (isnan(local_energy) || isinf(local_energy) || isnan(global_energy) || isinf(global_energy)) return;
+    // Keep ordinary radiance, reduce only extreme outliers. The floor
+    // avoids extinguishing reflections in a dark/uncaptured cell.
+    float cap = max(0.10, 3.0*max(local_energy,0.25*global_energy));
+    float has = dot(max(c,0.0),LUMA);
+    if (has>cap) reflected[at.xy] = max(c,0.0)*(cap/has);
+}
 #endif
 
 #ifdef RAISE
@@ -513,13 +554,28 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // How open it is (as in beloooo's cd9f78ce).
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+#ifdef V117_SHADOW
+    // Fixed symmetric kernel and undithered reconstruction suppress the
+    // stand-in's own stipple. Native shadow maps are not rewritten.
+    float noise = 0.5;
+#else
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+#endif
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
         for (int i = 0; i < N; i++) {
+#ifdef V117_SHADOW
+            // Paired directions at the same radius, deterministic.
+            float a = (i/2)*2.399963 + (i&1)*3.14159265;
+#else
             float a = i * 2.399963 + noise * 6.2831853;
+#endif
+            #ifdef V117_SHADOW
+            float2 o = float2(cos(a), sin(a)) * (sqrt((2*(i/2) + 1.0) / N) * px);
+#else
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+#endif
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
@@ -584,7 +640,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
+#ifdef V117_LIGHT
+    // Reduce the diffuse fallback's ability to retain implausibly bright
+    // native indirect values. Keep direct lighting outside this pass intact.
+    float top = max(dot(found, LUMA) * min(most,2.0), 1e-6);
+#else
     float top = max(dot(found, LUMA) * most, 1e-6);
+#endif
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
 #ifdef V115_LOCAL_ENERGY
@@ -625,6 +687,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    limit_reflection: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -641,7 +704,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         let half = if crate::host::v114_enabled("reflect") { "#define V114_HALF_REFLECTION 1\n" } else { "" };
         let light = if crate::host::v115_enabled("light") { "#define V115_LOCAL_ENERGY 1\n" } else { "" };
         let feedback = if crate::host::v116_enabled("light") { "#define V116_FEEDBACK 1\n" } else { "" };
-        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let shadow = if crate::host::v117_enabled("shadow") { "#define V117_SHADOW 1\n" } else { "" };
+        let energy = if crate::host::v117_enabled("light") { "#define V117_LIGHT 1\n" } else { "" };
+        let gather = if crate::host::v117_enabled("gather") { "#define V117_GATHER 1\n" } else { "" };
+        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}{shadow}{energy}{gather}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -662,6 +728,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let limit_reflection = if crate::host::v117_enabled("reflect") {
+        pipeline("REFLECT", s!("limit_reflection"))?
+    } else { reflect.clone() };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -672,6 +741,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        limit_reflection,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -709,6 +779,7 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    pub(crate) limit_only: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -870,6 +941,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let gather = || {
+            run(&pass.gather, 20, 45, 1);
+            if crate::host::v117_enabled("gather") {
+                crate::host::v117_count(7, 1);
+                crate::host::v117_count(8, 160*90*64*36*3/4);
+            } else { crate::host::v117_count(9, 1); }
+        };
         match role {
             Role::Radiance => {
                 if feedback {
@@ -880,13 +958,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                if crate::host::v117_enabled("light") { crate::host::v117_count(5, 1); }
+            },
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    gather();
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if crate::host::v117_enabled("shadow") { crate::host::v117_count(1, 1); }
+                if crate::host::v117_enabled("light") { crate::host::v117_count(6, 1); }
                 if feedback { crate::host::v116_count(15, 1); }
                 if crate::host::v115_enabled("light") {
                     crate::host::v115_count(11, 1);
@@ -896,9 +979,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if views.limit_only {
+                    run(&pass.limit_reflection, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    crate::host::v117_count(3, 1);
+                } else {
+                    run(&pass.place, 8, 9, 1);
+                    gather();
+                    run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
         }
     }

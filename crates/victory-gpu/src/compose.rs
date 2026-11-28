@@ -26,6 +26,23 @@ V vs(uint id : SV_VertexID) {
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+#ifdef V117_SHARP
+    // Bounded scene-only contrast restoration: do not sharpen the UI or
+    // invent halos outside the local range. Sample offsets are in scene pixels.
+    uint sw, sh;
+    scene.GetDimensions(sw, sh);
+    float2 px = 1.0 / float2(sw, sh);
+    float3 a = scene.SampleLevel(smooth_, v.uv + float2(px.x,0), 0).rgb;
+    float3 b = scene.SampleLevel(smooth_, v.uv - float2(px.x,0), 0).rgb;
+    float3 c = scene.SampleLevel(smooth_, v.uv + float2(0,px.y), 0).rgb;
+    float3 d = scene.SampleLevel(smooth_, v.uv - float2(0,px.y), 0).rgb;
+    float3 lo = min(s.rgb, min(min(a,b),min(c,d)));
+    float3 hi = max(s.rgb, max(max(a,b),max(c,d)));
+    float3 delta = s.rgb - (a+b+c+d)*0.25;
+    float contrast = max(hi.r-lo.r,max(hi.g-lo.g,hi.b-lo.b));
+    float gain = 0.32 * (1.0-smoothstep(0.08,0.35,contrast));
+    s.rgb = clamp(s.rgb + clamp(gain*delta,-0.025,0.025),lo,hi);
+#endif
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
@@ -44,12 +61,15 @@ unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
+    let source = if crate::host::v117_enabled("sharp") {
+        format!("#define V117_SHARP 1\n{SOURCE}")
+    } else { SOURCE.to_owned() };
     // SAFETY: the source and names live through the call; the out pointer is
     // ours.
     unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,
@@ -186,6 +206,7 @@ impl Composer {
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
+        if crate::host::v117_enabled("sharp") { crate::host::v117_count(0, 1); }
         Ok(())
     }
 }
