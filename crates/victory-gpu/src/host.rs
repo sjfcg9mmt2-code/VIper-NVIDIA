@@ -1671,10 +1671,11 @@ impl PlanePass {
 /// scissor and topology and puts none of them back: it is for a list that
 /// records nothing of the title's after it.
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    owner: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) -> bool {
+    let list=&owner.list;
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return false;
     };
@@ -1692,9 +1693,34 @@ fn record_plane_pass(
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
         return false;
     };
+    // Shader-visible descriptors are consumed at execution, not recording.
+    // Retain the exact per-pass heap and resources through the list fence.
+    let private = if v120_enabled("planes") {
+        let count=u32::from(of.DepthOrArraySize)*u32::from(of.MipLevels);
+        if count==0 || of.Width!=twin.Width || of.Height!=twin.Height
+            || of.DepthOrArraySize!=twin.DepthOrArraySize || of.MipLevels!=twin.MipLevels
+            || of.SampleDesc.Count!=1 || twin.SampleDesc.Count!=1 {
+            v120_count(7,1); return false;
+        }
+        let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe { host.device.CreateDescriptorHeap(
+            &D3D12_DESCRIPTOR_HEAP_DESC { Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors:count, Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask:0 }) };
+        let Ok(heap)=made else {v120_count(7,1);return false;};
+        owner.keep(&heap);
+        owner.keep(depth);
+        owner.keep(plane);
+        v120_count(5,1);
+        v120_count(6,u64::from(count));
+        Some(heap)
+    } else {None};
+    let (cpu_base,gpu_base)=match &private {
+        Some(heap)=>unsafe {(heap.GetCPUDescriptorHandleForHeapStart().ptr,heap.GetGPUDescriptorHandleForHeapStart().ptr)},
+        None=>(pass.cpu,pass.gpu),
+    };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let slot = if private.is_some() {slice*u32::from(of.MipLevels)+mip}
+                else {pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS};
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -1724,17 +1750,17 @@ fn record_plane_pass(
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+                ptr: cpu_base + (slot * pass.step) as usize,
             };
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+                ptr: gpu_base + u64::from(slot * pass.step),
             };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
             unsafe {
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                list.SetDescriptorHeaps(&[Some(private.as_ref().unwrap_or(&pass.views).clone())]);
                 list.SetGraphicsRootSignature(&root);
                 list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -2442,8 +2468,14 @@ enum Step {
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
+struct V120Timing {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    roles: Vec<usize>,
+}
 #[derive(Default)]
 struct Deferred {
+    v120_timing: Option<V120Timing>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -3467,6 +3499,32 @@ fn v119_log(frames: f64) {
     tracing::info!("V11.9 batch per frame: accepted joins {:.2}, limit refusals {:.2}, dependency refusals {:.2}; enabled={}",c[17],c[18],c[19],v119_enabled("batch"));
 }
 
+// V12: individually reversible ownership, depth, transport and profiling work.
+static V120: [std::sync::atomic::AtomicU64; 22] = [const { std::sync::atomic::AtomicU64::new(0) }; 22];
+pub(crate) fn v120_enabled(which: &str) -> bool {
+    static FLAGS: [OnceLock<bool>; 5] = [const { OnceLock::new() }; 5];
+    let (i,key) = match which {
+        "ownership" => (0,"VICTORY_V120_OWNERSHIP"),
+        "planes" => (1,"VICTORY_V120_PLANES"),
+        "hierarchy" => (2,"VICTORY_V120_HIERARCHY"),
+        "surface" => (3,"VICTORY_V120_SURFACE"),
+        "timing" => (4,"VICTORY_V120_TIMING"),
+        _ => return false,
+    };
+    *FLAGS[i].get_or_init(|| std::env::var_os(key).is_some_and(|v| v == "1"))
+}
+pub(crate) fn v120_count(i: usize, n: u64) { V120[i].fetch_add(n,Ordering::Relaxed); }
+fn v120_log(frames: f64) {
+    let a=V120.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
+    let f=frames.max(1.0);
+    let mib=|i:usize|a[i] as f64/f/1048576.0;
+    tracing::info!("V12 ownership: proven-clean ranges/frame {:.2}, clean MiB/frame {:.3}, unknown MiB/frame {:.3}, dirty MiB/frame {:.3}, range-generation checks/frame {:.2}; enabled={}",a[0] as f64/f,mib(1),mib(2),mib(3),a[4] as f64/f,v120_enabled("ownership"));
+    tracing::info!("V12 depth lifetime: heaps/frame {:.2}, views/frame {:.2}, allocation or shape failures/frame {:.2}; enabled={}",a[5] as f64/f,a[6] as f64/f,a[7] as f64/f,v120_enabled("planes"));
+    tracing::info!("V12 transport: superblock builds/frame {:.2}, hierarchy gathers/frame {:.2}, surface-confidence resolves/frame {:.2}, reflection-confidence passes/frame {:.2}; hierarchy={}, surface={}",a[8] as f64/f,a[9] as f64/f,a[10] as f64/f,a[11] as f64/f,v120_enabled("hierarchy"),v120_enabled("surface"));
+    let mean=|i:usize|a[i+1] as f64 / a[i].max(1) as f64 / 1000.0;
+    tracing::info!("V12 GPU timing (completed sampled passes): radiance n={} mean {:.3} ms, resolve n={} mean {:.3} ms, air n={} mean {:.3} ms, reflection n={} mean {:.3} ms; allocation/map failures={}, unsupported queue samples={}; enabled={}",a[12],mean(12),a[14],mean(14),a[16],mean(16),a[18],mean(18),a[20],a[21],v120_enabled("timing"));
+}
+
 fn fine_ownership() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V11_FINE_OWNERSHIP").is_some_and(|v| v == "1"))
@@ -4168,6 +4226,7 @@ fn late_line(frames: f64) {
     v117_log(frames);
     v118_log(frames);
     v119_log(frames);
+    v120_log(frames);
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
@@ -5486,13 +5545,18 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        let v120_frequency=if v120_enabled("timing") && !two_queues::on() {
+            unsafe {self.queue.GetTimestampFrequency()}.ok().filter(|&f|f!=0)
+        } else {None};
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        let list=flight.lists[i].host();
+                        if let Some(freq)=v120_frequency {list.v120_collect(freq);}
+                        read_backs(list);
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
@@ -6941,6 +7005,7 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        if v120_enabled("timing") {self.v120_resolve();}
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -7298,7 +7363,7 @@ impl HostList {
         let Some(plane) = &twin.plane else { return false };
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        let ran = record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        let ran = record_plane_pass(self, &depth.texture, &plane.texture);
         self.settle(plane, UNORDERED_ACCESS);
         ran
     }
@@ -8080,6 +8145,63 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
+    pub(crate) fn v120_begin(&self, role: usize) -> Option<u32> {
+        if !v120_enabled("timing") || role>=4 {return None;}
+        static SAMPLE:[std::sync::atomic::AtomicU64;4]=[const{std::sync::atomic::AtomicU64::new(0)};4];
+        if SAMPLE[role].fetch_add(1,Ordering::Relaxed)%16!=0 {return None;}
+        if two_queues::on() {v120_count(21,1);return None;}
+        let mut d=self.deferred();
+        if d.v120_timing.is_none() {
+            let dev=&host()?.device;
+            let mut heap:Option<ID3D12QueryHeap>=None;
+            let mut back:Option<ID3D12Resource>=None;
+            let props=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()};
+            let desc=D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:128,Height:1,DepthOrArraySize:1,MipLevels:1,
+                SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()};
+            let ok=unsafe {
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC{Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:16,NodeMask:0},&mut heap).is_ok()
+                && dev.CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut back).is_ok()
+            };
+            let (Some(heap),Some(back))=(heap,back) else {v120_count(20,1);return None;};
+            if !ok {v120_count(20,1);return None;}
+            d.v120_timing=Some(V120Timing{heap,back,roles:Vec::new()});
+        }
+        let t=d.v120_timing.as_mut()?;
+        if t.roles.len()>=8 {return None;}
+        let at=(t.roles.len()*2) as u32;
+        t.roles.push(role);
+        unsafe {self.list.EndQuery(&t.heap,D3D12_QUERY_TYPE_TIMESTAMP,at);}
+        Some(at)
+    }
+    pub(crate) fn v120_end(&self, token: Option<u32>) {
+        let Some(at)=token else {return;};
+        if let Some(t)=self.deferred().v120_timing.as_ref() {
+            unsafe {self.list.EndQuery(&t.heap,D3D12_QUERY_TYPE_TIMESTAMP,at+1);}
+        }
+    }
+    fn v120_resolve(&self) {
+        if let Some(t)=self.deferred().v120_timing.as_ref() {
+            unsafe {self.list.ResolveQueryData(&t.heap,D3D12_QUERY_TYPE_TIMESTAMP,0,(2*t.roles.len()) as u32,&t.back,0);}
+        }
+    }
+    // Caller has observed completion of the queue fence; no added waits.
+    fn v120_collect(&self,frequency:u64) {
+        let d=self.deferred();
+        let Some(t)=d.v120_timing.as_ref() else {return;};
+        let mut data=std::ptr::null_mut();
+        let range=D3D12_RANGE{Begin:0,End:t.roles.len()*16};
+        unsafe {
+            if t.back.Map(0,Some(&range),Some(&mut data)).is_err() {v120_count(20,1);return;}
+            if data.is_null() {t.back.Unmap(0,None);v120_count(20,1);return;}
+            let ticks=std::slice::from_raw_parts(data.cast::<u64>(),t.roles.len()*2);
+            for (i,&role) in t.roles.iter().enumerate() {
+                let us=(ticks[2*i+1].saturating_sub(ticks[2*i]) as f64*1e6/frequency.max(1) as f64) as u64;
+                v120_count(12+role*2,1);v120_count(13+role*2,us);
+            }
+            t.back.Unmap(0,None);
+        }
+    }
+
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);

@@ -3849,18 +3849,37 @@ impl Shadow {
             .iter().filter(|&&(a, e)| a < to && e > from)
             .map(|&(a, e)| (a.max(from), e.min(to))).collect();
         if busy.is_empty() { return busy; }
-        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED { return joined(busy); }
+        let proof=crate::host::v120_enabled("ownership") && crate::watch::light();
+        let watched=self.watched.load(Ordering::Relaxed);
+        if watched == NOT_WATCHED {
+            if proof {crate::host::v120_count(2,busy.iter().map(|&(a,e)|(e-a) as u64).sum());}
+            return joined(busy);
+        }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut conflicts = Vec::new();
         for (a, e) in busy {
+            // Match the existing copy_stale/nothing_new proof for the
+            // exact intersection. Unknown or genuinely dirty bytes wait.
+            let ranged=if proof {self.ranged(a,e)} else {0};
+            if proof {
+                crate::host::v120_count(4,1);
+                if matches!(watched,1|GUARDED) && crate::watch::nothing_new(a,e,base,&copied,ranged) {
+                    crate::host::v120_count(0,1);crate::host::v120_count(1,(e-a) as u64);continue;
+                }
+            }
             match crate::watch::asked(a, e) {
                 Some((_, written)) => {
                     for page in stale_pages_in(base, &copied, a, e, &written) {
-                        conflicts.push(((page * PAGE).max(a), ((page + 1) * PAGE).min(e)));
+                        let (lo,hi)=((page*PAGE).max(a),((page+1)*PAGE).min(e));
+                        if proof && ranged!=0 && written.binary_search_by_key(&page,|&(p,_)|p).ok().is_none_or(|i|written[i].1<=ranged) {
+                            crate::host::v120_count(1,(hi-lo) as u64);continue;
+                        }
+                        if proof {crate::host::v120_count(3,(hi-lo) as u64);}
+                        conflicts.push((lo,hi));
                     }
                 }
-                None => conflicts.push((a, e)),
+                None => {if proof {crate::host::v120_count(2,(e-a) as u64);} conflicts.push((a,e));},
             }
         }
         joined(conflicts)

@@ -262,6 +262,7 @@ Texture2D<float> depth : register(t0);
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
 #define AGG (SHARES + 25 * CELLS)
+#define AGG2 (AGG + 2 * (CELLS/4))
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -412,7 +413,46 @@ void aggregate(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef SUPERAGGREGATE
+[RootSignature(RS)]
+[numthreads(8,2,1)]
+void superaggregate(uint3 at : SV_DispatchThreadID) {
+    if(at.x>=CX/4 || at.y>=CY/4) return;
+    uint group=at.y*(CX/4)+at.x;
+    float3 centre=0,energy=0;
+    float area=0,zmin=1e10,zmax=0,lmin=1e10,lmax=0,split=0;
+    for(uint k=0;k<4;k++){
+        uint child=(at.y*2+(k>>1))*(CX/2)+at.x*2+(k&1);
+        float4 c=cells[AGG+2*child], rgb=cells[AGG+2*child+1];
+        area+=c.w;centre+=c.xyz*c.w;energy+=rgb.rgb*c.w;
+        zmin=min(zmin,c.z);zmax=max(zmax,c.z);
+        float l=max(dot(rgb.rgb,LUMA),0.0);
+        lmin=min(lmin,l);lmax=max(lmax,l);split=max(split,rgb.w);
+    }
+    split=max(split,smoothstep(0.4,1.0,(zmax-zmin)/max(0.15,0.12*zmin)));
+    split=max(split,smoothstep(0.3,0.7,(lmax-lmin)/max(0.15,lmax)));
+    cells[AGG2+2*group]=float4(centre/max(area,1e-6),area);
+    cells[AGG2+2*group+1]=float4(energy/max(area,1e-6),split);
+}
+#endif
+
 #ifdef GATHER
+#if defined(V120_HIERARCHY) && defined(V118_AGGREGATE)
+void transport(float4 c,float3 L,float blend,float3 p,float r2,
+    inout float whole,inout float3 toward,inout float3 light,
+    inout float3 red,inout float3 green,inout float3 blue) {
+    float3 d=c.xyz-p;
+    float dd=dot(d,d);
+    float w=blend*c.w/(dd+r2);
+#ifdef V11_LOCAL_TRANSPORT
+    float relative=abs(c.z-p.z)/max(1.0,0.35*p.z);
+    w/=1.0+relative*relative;
+#endif
+    float3 dir=d/sqrt(dd+0.25*r2);
+    whole+=w;toward+=w*dir;light+=w*L;
+    red+=w*L.r*dir;green+=w*L.g*dir;blue+=w*L.b*dir;
+}
+#endif
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
@@ -421,6 +461,29 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+#if defined(V120_HIERARCHY) && defined(V118_AGGREGATE)
+    // 144 superblocks rather than 576 child blocks in coherent distant
+    // regions. Preserve original leaves around depth or radiance edges.
+    for(uint group=0;group<CELLS/16;group++){
+        float4 super_c=cells[AGG2+2*group], super_l=cells[AGG2+2*group+1];
+        float3 delta=super_c.xyz-p;
+        float refine=max(saturate(super_l.w),1.0-smoothstep(12.0,28.0,dot(delta,delta)/max(r2,1e-6)));
+        if(refine<1.0)transport(super_c,super_l.rgb,1.0-refine,p,r2,whole,toward,light,red,green,blue);
+        if(refine<=0.0)continue;
+        for(uint child=0;child<4;child++){
+            uint block=((group/(CX/4))*2+(child>>1))*(CX/2)+(group%(CX/4))*2+(child&1);
+            float4 c=cells[AGG+2*block], rgb=cells[AGG+2*block+1];
+            float3 dc=c.xyz-p;
+            float fine=max(saturate(rgb.w),1.0-smoothstep(2.5,6.0,dot(dc,dc)/max(r2,1e-6)));
+            if(fine<1.0)transport(c,rgb.rgb,refine*(1.0-fine),p,r2,whole,toward,light,red,green,blue);
+            if(fine<=0.0)continue;
+            for(uint k=0;k<4;k++){
+                uint i=((block/(CX/2))*2+(k>>1))*CX+(block%(CX/2))*2+(k&1);
+                transport(cells[CELLS+1+i],cells[i].rgb,refine*fine,p,r2,whole,toward,light,red,green,blue);
+            }
+        }
+    }
+#else
 #ifdef V118_AGGREGATE
     for(uint block=0;block<CELLS/4;block++) {
         float4 coarse=cells[AGG+2*block];
@@ -489,6 +552,7 @@ void gather(uint3 at : SV_DispatchThreadID) {
         }
 #endif
     }
+#endif // V120_HIERARCHY
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
@@ -664,6 +728,9 @@ void limit_reflection(uint3 at : SV_DispatchThreadID) {
     // Never let the room mean boost a reflection budget. Attenuate
     // high-energy outliers smoothly, without tinting or inventing a
     // glass/metal classification from colour alone.
+#ifdef V120_SURFACE
+    if(cells[CELLS].a<=0.0 || local_energy<=1e-5)return;
+#endif
     float cap=max(0.10,2.0*min(local_energy,max(global_energy,0.10)));
     float has=dot(max(c,0.0),LUMA);
     float knee=0.65*cap;
@@ -738,7 +805,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
+#ifdef V120_SURFACE
+            float confidence=1.0-smoothstep(0.45*radius,radius,abs(v.z));
+            sum += confidence*max(over,0.0)/sqrt(vv+1e-6)*saturate(1.0-vv/(radius*radius));
+#else
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+#endif
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
@@ -759,13 +831,22 @@ void raise(uint3 at : SV_DispatchThreadID) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
         float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+#ifdef V120_SURFACE
+        float relative=abs(z-c.z)/max(c.z,0.01);
+        float w=b.x*b.y*(1.0-smoothstep(0.04,0.20,relative))/(0.02+relative);
+#else
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+#endif
         uint at0 = (q.y * PX + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
         sum += w;
     }
+#ifdef V120_SURFACE
+    if(sum<1e-5 || isnan(sum) || isinf(sum))return;
+    float reconstruction_confidence=smoothstep(0.005,0.25,sum);
+#endif
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
@@ -797,6 +878,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+#ifdef V120_SURFACE
+    float3 native_indirect=was;
+#endif
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
 #ifdef V117_LIGHT
@@ -823,6 +907,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #else
     float3 now = max(was, found);
 #endif
+#ifdef V120_SURFACE
+    // Fade the reconstruction at uncertain surfaces rather than
+    // introducing a second abrupt shadow boundary.
+    now=lerp(native_indirect,now,reconstruction_confidence);
+    was=lerp(native_indirect,was,reconstruction_confidence);
+#endif
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -842,7 +932,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2 * (CELLS / 4)) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2 * (CELLS / 4) + 2 * (CELLS / 16)) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -852,6 +942,7 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     aggregate: ID3D12PipelineState,
+    superaggregate: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -880,7 +971,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         let depth = if crate::host::v118_enabled("depth") { "#define V118_DEPTH 1\n" } else { "" };
         let stable=if crate::host::v119_enabled("stable") { "#define V119_STABLE 1\n" } else { "" };
         let reflection=if crate::host::v119_enabled("reflect") { "#define V119_REFLECT 1\n" } else { "" };
-        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}{shadow}{energy}{gather}{aggregate}{spatial}{depth}{stable}{reflection}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let hierarchy=if crate::host::v120_enabled("hierarchy") {"#define V120_HIERARCHY 1\n"} else {""};
+        let surface=if crate::host::v120_enabled("surface") {"#define V120_SURFACE 1\n"} else {""};
+        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}{shadow}{energy}{gather}{aggregate}{spatial}{depth}{stable}{reflection}{hierarchy}{surface}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -899,6 +992,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let aggregate = if crate::host::v118_enabled("aggregate") { pipeline("AGGREGATE",s!("aggregate"))? } else { gather.clone() };
+    let superaggregate=if crate::host::v120_enabled("hierarchy") && crate::host::v118_enabled("aggregate") {pipeline("SUPERAGGREGATE",s!("superaggregate"))?} else {aggregate.clone()};
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -913,6 +1007,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         aggregate,
+        superaggregate,
         raise,
         air,
         reflect,
@@ -1103,6 +1198,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let feedback = crate::host::v116_enabled("light");
     let first_history = feedback && role == Role::Radiance && !KEPT.load(Ordering::Relaxed);
     words[11] = if first_history { 2.0f32 } else if feedback || once() { 1.0f32 } else { 0.0 }.to_bits();
+    let role_index = match role { Role::Radiance => 0, Role::Resolve => 1, Role::Air => 2, Role::Miss => 3 };
+    let v120_stamp=list.v120_begin(role_index);
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1124,6 +1221,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             if crate::host::v118_enabled("aggregate") {
                 run(&pass.aggregate,4,9,1);
                 crate::host::v118_count(0,1);
+                if crate::host::v120_enabled("hierarchy") {
+                    run(&pass.superaggregate,2,5,1);
+                    crate::host::v120_count(8,1);
+                    crate::host::v120_count(9,1);
+                }
             }
             run(&pass.gather, 20, 45, 1);
             if crate::host::v118_enabled("aggregate") {
@@ -1181,7 +1283,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         }
     }
-    let role_index = match role { Role::Radiance => 0, Role::Resolve => 1, Role::Air => 2, Role::Miss => 3 };
+    list.v120_end(v120_stamp);
+    if crate::host::v120_enabled("surface") {
+        if role==Role::Resolve {crate::host::v120_count(10,1);}
+        if role==Role::Miss && views.limit_only {crate::host::v120_count(11,1);}
+    }
     V11_ROLES[role_index].fetch_add(1, AtomicOrdering::Relaxed);
     true
 }
