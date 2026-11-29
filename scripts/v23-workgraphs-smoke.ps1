@@ -26,6 +26,11 @@ if ($RestoreAndBuild) {
 $exe=Join-Path $sample 'bin\x64\Release\D3D12HelloWorkGraphs.exe'
 if (!(Test-Path -LiteralPath $exe)) { throw 'Build the pinned Release x64 sample or use -RestoreAndBuild.' }
 $dir=Split-Path -Parent $exe
+# Upstream opens this shader by relative filename; the project did not deploy it.
+$shader=Join-Path $sample 'D3D12HelloWorkGraphs.hlsl'
+if (!(Test-Path -LiteralPath $shader -PathType Leaf)) { throw 'Pinned sample shader missing.' }
+Copy-Item -LiteralPath $shader -Destination (Join-Path $dir 'D3D12HelloWorkGraphs.hlsl') -Force
+Write-Host "Staged sample HLSL SHA256: $((Get-FileHash -LiteralPath $shader).Hash)"
 $meta=[ordered]@{sourceCommit=$pin;builtThisRun=[bool]$RestoreAndBuild;exeSha256=(Get-FileHash -LiteralPath $exe).Hash;gpu=@(Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion);agility='1.618.3';dxc='1.8.2505.32'}
 $meta | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $run 'metadata.json') -Encoding UTF8
 $expected=@(5,18,39,68,2,4,6,8)
