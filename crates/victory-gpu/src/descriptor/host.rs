@@ -1309,9 +1309,28 @@ struct Due {
     fresh: Vec<(u64, u32, u64)>,
 }
 
+static V20_TEXTURE_EVENTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn v20_texture_events_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V20_TEXTURE_EVENTS").is_some_and(|v| v == "1"))
+}
+
+fn v20_texture_event(kind: usize) {
+    if v20_texture_events_on() {
+        V20_TEXTURE_EVENTS[kind].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 static V20_TEXTURE_ORDER: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 pub(crate) fn v20_texture_order_line(frames: f64) {
+    if v20_texture_events_on() {
+        let [stale, removed, deferred, held, partial, rechecked] =
+            V20_TEXTURE_EVENTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(stale, removed, deferred, held, partial, rechecked,
+            "V20 texture queue events (callbacks, not unique resources or uploads)");
+    }
     let [calls, retries, fresh, selected, selected_fresh, us] =
         V20_TEXTURE_ORDER.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     if calls != 0 {
@@ -1421,12 +1440,17 @@ impl Due {
 impl TextureQueue {
     /// The entry of `index` if it is still the write the pass was handed.
     fn same(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
-        self.slots.get_mut(&index).filter(|w| w.write == write)
+        let current = self.slots.get_mut(&index).filter(|w| w.write == write);
+        if current.is_none() {
+            v20_texture_event(0);
+        }
+        current
     }
 
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
+            v20_texture_event(1);
             self.take_out(index);
         }
     }
@@ -1435,6 +1459,7 @@ impl TextureQueue {
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
         if let Some(w) = self.same(index, write) {
+            v20_texture_event(2);
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
         }
@@ -1452,6 +1477,7 @@ impl TextureQueue {
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
         if let Some(w) = self.same(index, write) {
+            v20_texture_event(3);
             w.due = w.due.max(due);
             self.held.insert(index, write);
         }
@@ -1475,6 +1501,7 @@ impl TextureQueue {
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
+            v20_texture_event(4);
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
         }
     }
@@ -1486,6 +1513,7 @@ impl TextureQueue {
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
         if let Some(w) = self.same(index, write) {
+            v20_texture_event(5);
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
         }
@@ -6265,6 +6293,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v20_queue_stress_preserves_order_and_generation_metadata() {
+        for (nr, nf) in [(0usize, 20827usize), (10413, 10414), (20827, 0), (213600, 213600)] {
+            let make = || Due {
+                again: (0..nr).map(|i| (0, i as u32, (i * 2 + 1) as u64,
+                    Some((1, 2, 3, 4, i as u64)))).collect(),
+                fresh: (0..nf).rev().map(|i| (0, (nr + i) as u32, (i * 2 + 2) as u64)).collect(),
+            };
+            for cap in [0, 1, 2, 501, 4096] {
+                for fair in [false, true] {
+                    assert_eq!(make().ordered_with(cap, true, fair),
+                        make().ordered_with(cap, false, fair));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v20_stale_callbacks_leave_new_write_intact() {
+        let mut q = TextureQueue::default();
+        q.written(7, 1, 0, false);
+        let old = q.slots[&7].write;
+        q.written(7, 2, 0, false);
+        let current = q.slots[&7].write;
+        assert_ne!(old, current);
+        q.done(7, old);
+        q.later(7, old, 100, 8);
+        q.hold(7, old, 100);
+        q.partly(7, old, 100, 32);
+        q.recheck(7, old, 100, (1, 2), 3, 1, 2);
+        let w = &q.slots[&7];
+        assert_eq!((w.write, w.due, w.looks, w.mapped), (current, 0, 0, 0));
+        assert_eq!(w.checked, (0, 0, 0, 0, 0));
+        assert!(!q.held.contains_key(&7));
+        q.done(7, current);
+        assert!(!q.slots.contains_key(&7));
     }
 
     #[test]
