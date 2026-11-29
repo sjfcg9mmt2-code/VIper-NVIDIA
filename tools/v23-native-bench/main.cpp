@@ -9,6 +9,9 @@
 #include <vector>
 #include <stdexcept>
 #include <algorithm>
+#ifdef V23_D3D12MA
+#include "D3D12MemAlloc.h"
+#endif
 using Microsoft::WRL::ComPtr;
 using Clock=std::chrono::steady_clock;
 static void check(HRESULT hr,const char* what) {
@@ -32,30 +35,69 @@ static void enhanced_copy_barrier(ID3D12GraphicsCommandList7* l,ID3D12Resource* 
     D3D12_BARRIER_GROUP group{};group.Type=D3D12_BARRIER_TYPE_BUFFER;group.NumBarriers=1;group.pBufferBarriers=&b;
     l->Barrier(1,&group);
 }
-static void allocation_bench(ID3D12Device* d){
+#ifdef V23_D3D12MA
+// Allocation references must outlive the resources they back.
+struct AllocationRef {
+    D3D12MA::Allocation* p=nullptr;
+    AllocationRef()=default;
+    AllocationRef(const AllocationRef&)=delete;
+    AllocationRef& operator=(const AllocationRef&)=delete;
+    ~AllocationRef(){if(p)p->Release();}
+};
+struct AllocatorRef {
+    D3D12MA::Allocator* p=nullptr;
+    ~AllocatorRef(){if(p)p->Release();}
+};
+#endif
+static void allocation_bench(ID3D12Device* d, IDXGIAdapter* adapter){
     constexpr UINT count=128;
     constexpr UINT64 size=256ull*1024;
     D3D12_RESOURCE_DESC rd{};rd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;rd.Width=size;rd.Height=1;rd.DepthOrArraySize=1;rd.MipLevels=1;rd.SampleDesc.Count=1;rd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     auto info=d->GetResourceAllocationInfo(0,1,&rd);
     if(info.SizeInBytes==UINT64_MAX || info.SizeInBytes==0 || info.Alignment==0 || info.SizeInBytes%info.Alignment!=0 || info.SizeInBytes>UINT64_MAX/count)throw std::runtime_error("invalid allocation info");
     D3D12_HEAP_DESC hd{};hd.SizeInBytes=info.SizeInBytes*count;hd.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;hd.Properties.CreationNodeMask=1;hd.Properties.VisibleNodeMask=1;hd.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-    std::vector<double> times[2];
-    for(int i=0;i<7;++i)for(int turn=0;turn<2;++turn){
-        int mode=(turn+i)%2;
+    int modes=2;
+#ifdef V23_D3D12MA
+    modes=3;
+    AllocatorRef allocator;
+    D3D12MA::ALLOCATOR_DESC desc{};desc.pDevice=d;desc.pAdapter=adapter;
+    auto init=Clock::now();
+    check(D3D12MA::CreateAllocator(&desc,&allocator.p),"D3D12MA allocator initialization");
+    std::printf("d3d12ma_init_ms=%.3f\n",ms(init));
+#else
+    (void)adapter;
+#endif
+    const char* names[]={"committed","placed","d3d12ma"};
+    std::vector<double> times[3];
+    for(int i=0;i<7;++i)for(int turn=0;turn<modes;++turn){
+        int mode=(turn+i)%modes;
         ComPtr<ID3D12Heap> heap;
+#ifdef V23_D3D12MA
+        std::vector<AllocationRef> backing(mode==2?count:0);
+#endif
         std::vector<ComPtr<ID3D12Resource>> resources(count);
         auto start=Clock::now();
-        if(mode)check(d->CreateHeap(&hd,IID_PPV_ARGS(&heap)),"placed backing heap");
+        if(mode==1)check(d->CreateHeap(&hd,IID_PPV_ARGS(&heap)),"placed backing heap");
         for(UINT j=0;j<count;++j){
-            if(mode)check(d->CreatePlacedResource(heap.Get(),info.SizeInBytes*j,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&resources[j])),"placed resource");
+#ifdef V23_D3D12MA
+            if(mode==2){
+                D3D12MA::ALLOCATION_DESC ad{};ad.HeapType=D3D12_HEAP_TYPE_DEFAULT;
+                check(allocator.p->CreateResource(&ad,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,&backing[j].p,IID_PPV_ARGS(&resources[j])),"D3D12MA resource");
+            }else
+#endif
+            if(mode==1)check(d->CreatePlacedResource(heap.Get(),info.SizeInBytes*j,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&resources[j])),"placed resource");
             else check(d->CreateCommittedResource(&hd.Properties,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&resources[j])),"committed resource");
         }
         double create=ms(start);
-        auto release=Clock::now();resources.clear();heap.Reset();double destroy=ms(release);
-        std::printf("allocation mode=%s count=%u logical_bytes=%llu iteration=%d warmup=%d create_ms=%.3f release_ms=%.3f\n",mode?"placed":"committed",count,(unsigned long long)(size*count),i,i<2,create,destroy);
+        auto release=Clock::now();resources.clear();
+#ifdef V23_D3D12MA
+        backing.clear();
+#endif
+        heap.Reset();double destroy=ms(release);
+        std::printf("allocation mode=%s count=%u logical_bytes=%llu iteration=%d warmup=%d create_ms=%.3f release_ms=%.3f\n",names[mode],count,(unsigned long long)(size*count),i,i<2,create,destroy);
         if(i>=2)times[mode].push_back(create);
     }
-    for(int mode=0;mode<2;++mode){auto& v=times[mode];std::sort(v.begin(),v.end());std::printf("allocation_summary mode=%s median_create_ms=%.3f min_ms=%.3f max_ms=%.3f\n",mode?"placed":"committed",v[v.size()/2],v.front(),v.back());}
+    for(int mode=0;mode<modes;++mode){auto& v=times[mode];std::sort(v.begin(),v.end());std::printf("allocation_summary mode=%s median_create_ms=%.3f min_ms=%.3f max_ms=%.3f\n",names[mode],v[v.size()/2],v.front(),v.back());}
 }
 int main(int argc,char** argv){
  try {
@@ -83,7 +125,7 @@ int main(int argc,char** argv){
     bool gpu=SUCCEEDED(h16)&&o16.GPUUploadHeapSupported;
     std::printf("enhanced_barriers=%d query_hr=0x%08lx\n",SUCCEEDED(h12)&&o12.EnhancedBarriersSupported,(unsigned long)h12);
     std::printf("gpu_upload=%d query_hr=0x%08lx\n",gpu,(unsigned long)h16);
-    if(allocations)allocation_bench(d.Get());
+    if(allocations)allocation_bench(d.Get(),a.Get());
     if(!transfers)return 0;
     D3D12_COMMAND_QUEUE_DESC qd{};qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
     ComPtr<ID3D12CommandQueue> q;check(d->CreateCommandQueue(&qd,IID_PPV_ARGS(&q)),"queue");
