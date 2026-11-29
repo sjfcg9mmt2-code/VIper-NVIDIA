@@ -7,6 +7,7 @@ param(
     [string]$DxcPath,
     [string]$VulkanInfoPath,
     [switch]$RestoreAndBuild,
+    [string]$SetupLog,
     [ValidateRange(60,7200)][int]$TimeoutSeconds=900
 )
 $ErrorActionPreference='Stop'
@@ -14,6 +15,7 @@ $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $run=Join-Path $env:TEMP ('viper-v23-suite-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $run | Out-Null
 Write-Host "SUITE REPORT: $run"
+if ($SetupLog -and (Test-Path -LiteralPath $SetupLog)) { Copy-Item -LiteralPath $SetupLog -Destination (Join-Path $run "setup.log") }
 $results=New-Object 'System.Collections.Generic.List[object]'
 $psExe=Join-Path $PSHOME 'powershell.exe'
 if (!(Test-Path -LiteralPath $psExe)) { throw 'Use Windows PowerShell 5.1.' }
@@ -78,6 +80,18 @@ Step 'nvcomp' ("& "+(Quote-PS $NvcompPython)+" "+(Quote-PS (Join-Path $root 'too
 Step 'workgraphs' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-workgraphs-smoke.ps1'))+" -Checkout "+(Quote-PS $WorkGraphsPath)+$buildSwitch) $(if(!$WorkGraphsPath){'No approved Work Graphs checkout supplied'}else{''})
 $vkArg=if($VulkanInfoPath){' -VulkanInfoPath '+(Quote-PS $VulkanInfoPath)}else{''}
 Step 'vulkan-inventory' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-vulkan-inventory.ps1'))+" -OutputDirectory "+(Quote-PS (Join-Path $run 'vulkan'))+$vkArg) $(if(!$hasVk){'vulkaninfo unavailable'}else{''})
+# Collect small nested reports without copying generated binaries or corpora.
+foreach ($name in @('shader-pipeline','directstorage','workgraphs')) {
+    $outer=Join-Path $run ($name+'.log')
+    if (!(Test-Path -LiteralPath $outer)) { continue }
+    $line=Get-Content -LiteralPath $outer | Where-Object { $_ -match '^Report directory: ' } | Select-Object -First 1
+    if (!$line) { continue }
+    $nested=$line.Substring(18).Trim()
+    if (!(Test-Path -LiteralPath $nested -PathType Container)) { continue }
+    $dest=Join-Path $run ($name+'-details')
+    New-Item -ItemType Directory -Path $dest -Force | Out-Null
+    Get-ChildItem -LiteralPath $nested -File | Where-Object { $_.Extension -in @('.json','.log','.txt') -and $_.Length -lt 20MB } | Copy-Item -Destination $dest
+}
 Save-Results
 $zip=$run+'.zip'
 Compress-Archive -Path (Join-Path $run '*') -DestinationPath $zip
