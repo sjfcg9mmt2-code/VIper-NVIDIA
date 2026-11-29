@@ -33,10 +33,11 @@ function Step([string]$Name,[string]$Command,[string]$SkipReason='') {
     $sw=[Diagnostics.Stopwatch]::StartNew()
     try {
         $p=Start-Process -FilePath $psExe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -WorkingDirectory $root -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        $null=$p.Handle # retain process handle before exit for Windows PowerShell
         if (!$p.WaitForExit($TimeoutSeconds*1000)) {
             & taskkill.exe /PID $p.Id /T /F | Out-Null
             $status='timeout';$rc=$null
-        } else { $p.WaitForExit();$rc=$p.ExitCode;$status=if($rc -eq 0){'completed'}else{'failed'} }
+        } else { $p.WaitForExit();$rc=$p.ExitCode;$status=if($null -eq $rc){'unknown_exit'}elseif($rc -eq 0){'completed'}else{'failed'} }
         $sw.Stop()
         $results.Add([ordered]@{name=$Name;status=$status;exitCode=$rc;seconds=$sw.Elapsed.TotalSeconds;stdout=$stdout;stderr=$stderr})
         Write-Host "[$status] $Name"
@@ -82,4 +83,4 @@ $zip=$run+'.zip'
 Compress-Archive -Path (Join-Path $run '*') -DestinationPath $zip
 Write-Host "UPLOAD THIS REPORT: $zip"
 $results | ForEach-Object { Write-Host ($_.name+' : '+$_.status) }
-if (@($results | Where-Object {$_.status -in @('failed','timeout')}).Count -gt 0) { exit 1 }
+if (@($results | Where-Object {$_.status -in @('failed','timeout','unknown_exit')}).Count -gt 0) { exit 1 }

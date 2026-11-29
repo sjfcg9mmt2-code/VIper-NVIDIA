@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param([string]$DxcPath)
 $ErrorActionPreference = 'Stop'
-if (!$DxcPath) { $DxcPath = (Get-Command dxc.exe -CommandType Application -ErrorAction Stop).Source }
+if (!$DxcPath) { $DxcPath = (Get-Command dxc.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source }
 $dxc = (Resolve-Path -LiteralPath $DxcPath).Path
 $cl = (Get-Command cl.exe -CommandType Application -ErrorAction Stop).Source
 $src = Join-Path $PSScriptRoot '..\tools\v23-shader-bench'
