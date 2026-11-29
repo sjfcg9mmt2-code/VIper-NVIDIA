@@ -135,12 +135,18 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
+    /// The lowest fitting range, without changing allocator state.
+    fn fitting(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        if len == 0 || align == 0 { return None; }
+        self.0.iter().find_map(|(&start, &size)| {
+            let at = start.checked_next_multiple_of(align)?;
+            (at.checked_add(len)? <= start.checked_add(size)?).then_some((start, size, at))
+        })
+    }
+
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
-            let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+        let (start, size, at) = self.fitting(len, align)?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -188,6 +194,21 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+}
+
+static V20_POOL_SCANS: AtomicU64 = AtomicU64::new(0);
+
+fn v20_pool_scan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V20_POOL_SCAN").is_none_or(|v| v != "0"))
+}
+
+fn oldest_fitting<B>(blocks: &[Option<Block<B>>], len: u64, align: u64) -> Option<usize> {
+    blocks.iter().enumerate().filter_map(|(i, b)| {
+        let b = b.as_ref()?;
+        b.free.fitting(len, align)?;
+        Some((b.made, i))
+    }).min().map(|(_, i)| i)
 }
 
 struct Pool<B> {
@@ -240,10 +261,21 @@ impl<B: Clone> Pool<B> {
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            if v20_pool_scan() {
+                // Choose the same oldest fitting block, including index tie
+                // breaking, without allocating or sorting a candidate vector.
+                let selected = oldest_fitting(&self.blocks, len, align);
+                found = selected.and_then(|i| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+                let n = V20_POOL_SCANS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(scans = n, blocks = self.blocks.len(), "V20 pool fallback scans");
+                }
+            } else {
+                let mut unripe: Vec<(u64, usize)> =
+                    self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+                unripe.sort_unstable();
+                found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            }
         }
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -727,6 +759,38 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v20_pool_scan_matches_sorted_fallback() {
+        let mut pool: Pool<u32> = Pool::new(8);
+        for i in 0..128 {
+            let index = pool.add(i, u64::from(i % 13));
+            let block = pool.blocks[index].as_mut().unwrap();
+            block.free = Ranges::new(65536);
+            let _ = block.free.take(u64::from(i % 31) * 2048 + 1, 1);
+        }
+        for i in (0..128).step_by(7) { pool.blocks[i] = None; }
+        for len in [1, 4096, 16384, 32768, 65536, 65537] {
+            for align in [1, 256, 4096, 65536] {
+                let mut legacy: Vec<_> = pool.blocks.iter().enumerate()
+                    .filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+                legacy.sort_unstable();
+                let expected = legacy.into_iter().find_map(|(_, i)| {
+                    pool.blocks[i].as_ref()?.free.fitting(len, align).map(|_| i)
+                });
+                assert_eq!(oldest_fitting(&pool.blocks, len, align), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn v20_pool_range_invalid_input_does_not_mutate() {
+        let mut ranges = Ranges::new(1024);
+        assert_eq!(ranges.take(0, 1), None);
+        assert_eq!(ranges.take(1, 0), None);
+        assert_eq!(ranges.take(u64::MAX, 1), None);
+        assert!(ranges.whole(1024));
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
