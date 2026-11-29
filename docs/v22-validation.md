@@ -1,0 +1,7 @@
+# V22 compiler validation — milestone 1
+
+This standalone harness is opt-in and does not modify the renderer, load a game, install an SDK, or bundle external binaries. Supply a Microsoft-signed public DXC or an SDK compiler that you are authorised to use. Signature validation is not a licence check and does not establish the safety of adjacent DLLs. Obtain tools from trusted sources. Do not use an untrusted installation.
+
+`scripts/validate-v22-compiler.ps1 -Dxc <path> -InventoryOnly` records path, version, signature identity and SHA-256 without executing the compiler. Omit InventoryOnly to compile four original compute shaders twice: integer arithmetic, wave reduction, texture load/store, and group synchronisation. Each case logs exit codes, output hashes and reproducibility. Results live outside the repository under LOCALAPPDATA/victory/v22-validation.
+
+These are **compile smoke tests only**: equal binary hashes do not establish semantic correctness, and unequal hashes need not imply incorrect code. No GPU execution, VIper translation, console-specific ABI comparison, PIX capture or ray tracing validation is implemented in this milestone. Next: independently authored GPU execution tests with known expected values and a translator adapter; compare actual values rather than binary identities. Keep existing renderer and input branch intact. Windows execution has not been verified in the authoring environment.
