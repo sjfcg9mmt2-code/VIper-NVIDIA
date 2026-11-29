@@ -1,0 +1,10 @@
+# V23.6 NVIDIA nvCOMP standalone gzip probe
+
+Public documentation: https://docs.nvidia.com/cuda/nvcomp/installation.html ; https://docs.nvidia.com/cuda/nvcomp/samples/nvcomp.html ; https://docs.nvidia.com/cuda/archive/13.4.3/nvcomp/decompression_engine_faq.html
+Windows x64 wheel for nvidia-nvcomp-cu13 6.0.0.12 confirmed at https://pypi.nvidia.com/nvidia-nvcomp-cu13/ . Use a separately provisioned Python 3.9+ environment and compatible CUDA 13 driver/runtime. Review NVIDIA binary package licence and dependencies before installing. No automatic download, vendor binaries, GDKX or title assets. The package version is checked; transitive dependencies not locked; runtime version logged. The fixed-function decompression engine is documented for B200/B300/GB200/GB300, not GeForce RTX 5060 Ti. Automatic backend selection does not prove use of that engine.
+
+After installing the approved pinned package in a dedicated environment, run:
+python tools/v23-nvcomp-bench/bench.py > nvcomp-results.jsonl
+Optional --mib 4/16/64, --chunk-kib 64/128/256/512, --device 0. Use NVIDIA's supported Python/runtime pairing. No external input files accepted. If import/decode fails, preserve error; do not silently switch backend.
+
+Two deterministic synthetic corpora, CPU gzip generates identical independent compressed streams before timing. CPU Python gzip decode versus nvCOMP RAW Gzip batch decode with host output. Includes array import, transfers, output materialization and allocations; excludes compression and validation. Two warmups, five samples per mode/corpus, alternating order. Every decoded byte checked. Device index and nvidia-smi inventory are recorded, not proof of selected physical adapter; verify on multi-GPU machines. Not a direct comparison to SIMD zlib-rs or DirectStorage GDeflate; codecs and destination types differ. No D3D12/CUDA interop or concurrent graphics benchmark, no GPU-only timing, no production changes. Windows package import and execution unverified. Do not infer FPS from this microbenchmark.
