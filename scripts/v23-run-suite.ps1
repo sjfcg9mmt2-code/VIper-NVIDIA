@@ -46,45 +46,16 @@ function Step([string]$Name,[string]$Command,[string]$SkipReason='') {
     }
     Save-Results
 }
-$gitExe=Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
 $script:commit='unknown'
-if ($gitExe) {
-    $gitOutput=@(& $gitExe.Source -C $root rev-parse --verify HEAD 2> (Join-Path $run 'git.stderr.log'))
+try {
+    $gitOutput=@(& git.exe -C $root rev-parse --verify HEAD)
     $gitRc=$LASTEXITCODE
     $hash=($gitOutput -join '').Trim()
-    if ($gitRc -eq 0 -and $hash -match '^[0-9a-fA-F]{40,64}
-$hasCl=[bool](Get-Command cl.exe -CommandType Application -ErrorAction SilentlyContinue)
-$hasDxc=[bool]($DxcPath -or (Get-Command dxc.exe -CommandType Application -ErrorAction SilentlyContinue))
-$hasVk=[bool]($VulkanInfoPath -or (Get-Command vulkaninfo.exe -CommandType Application -ErrorAction SilentlyContinue))
-$noCl=if($hasCl){''}else{'x64 VS compiler not on PATH'}
-$buildSwitch=if($RestoreAndBuild){' -RestoreAndBuild'}else{''}
-Step 'inventory' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-host-inventory.ps1'))+" -OutputPath "+(Quote-PS (Join-Path $run 'inventory.json')))
-Step 'native-allocation' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-native-bench.cmd'))+" --allocation") $noCl
-Step 'native-transfer' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-native-bench.cmd'))+" --transfer") $noCl
-Step 'resident-compute' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-compute-bench.cmd'))) $noCl
-$shaderSkip=if(!$hasCl){$noCl}elseif(!$hasDxc){'DXC not available'}else{''}
-$dxcArg=if($DxcPath){' -DxcPath '+(Quote-PS $DxcPath)}else{''}
-Step 'shader-pipeline' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-shader-bench.ps1'))+$dxcArg) $shaderSkip
-$maSkip=if(!$hasCl){$noCl}elseif(!$D3D12MAPath){'No approved D3D12MA checkout supplied'}else{''}
-Step 'd3d12ma' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-d3d12ma-bench.cmd'))+" "+(Quote-PS $D3D12MAPath)) $maSkip
-Step 'directstorage' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-dstorage-bench.ps1'))+" -Checkout "+(Quote-PS $DirectStoragePath)+$buildSwitch) $(if(!$DirectStoragePath){'No approved DirectStorage checkout supplied'}else{''})
-Step 'nvcomp' ("& "+(Quote-PS $NvcompPython)+" "+(Quote-PS (Join-Path $root 'tools\v23-nvcomp-bench\bench.py'))) $(if(!$NvcompPython){'No approved nvCOMP Python environment supplied'}else{''})
-Step 'workgraphs' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-workgraphs-smoke.ps1'))+" -Checkout "+(Quote-PS $WorkGraphsPath)+$buildSwitch) $(if(!$WorkGraphsPath){'No approved Work Graphs checkout supplied'}else{''})
-$vkArg=if($VulkanInfoPath){' -VulkanInfoPath '+(Quote-PS $VulkanInfoPath)}else{''}
-Step 'vulkan-inventory' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-vulkan-inventory.ps1'))+" -OutputDirectory "+(Quote-PS (Join-Path $run 'vulkan'))+$vkArg) $(if(!$hasVk){'vulkaninfo unavailable'}else{''})
-Save-Results
-$zip=$run+'.zip'
-Compress-Archive -Path (Join-Path $run '*') -DestinationPath $zip
-Write-Host "UPLOAD THIS REPORT: $zip"
-$results | ForEach-Object { Write-Host ($_.name+' : '+$_.status) }
-if (@($results | Where-Object {$_.status -in @('failed','timeout')}).Count -gt 0) { exit 1 }
-) {
+    if ($gitRc -eq 0 -and $hash.Length -eq 40 -and $hash -notmatch '[^0-9a-fA-F]') {
         $script:commit=$hash
-    } else {
-        Write-Warning "Git commit identification failed (exit $gitRc). Continuing synthetic tests; see git.stderr.log."
     }
-} else {
-    Write-Warning 'git.exe not on PATH. Continuing synthetic tests with unknown commit.'
+} catch {
+    Write-Warning 'Git provenance unavailable; continuing.'
 }
 Write-Host "Source commit: $script:commit"
 $hasCl=[bool](Get-Command cl.exe -CommandType Application -ErrorAction SilentlyContinue)
