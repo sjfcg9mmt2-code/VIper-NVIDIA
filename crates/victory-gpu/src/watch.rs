@@ -706,6 +706,75 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
+/// Visit stale pages directly from the held journal instead of allocating
+/// a vector of every historic write. Unknown coverage stays unknown.
+/// The callback must not call back into the journal.
+pub(crate) fn visit_asked_stale(
+    start: usize, end: usize, base: usize, copied: &[u64],
+    mut visit: impl FnMut(usize) -> bool,
+) -> Option<bool> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal();
+    if !ahead_contains(&j.ahead, first, last) {
+        return None;
+    }
+    Some(visit_stale(&j.written, first, last, base, copied, &mut visit))
+}
+
+// True means the visitor requested an early stop. Only pages in the
+// copy's known extent are considered, as in shadow::stale_pages_in.
+fn visit_stale(
+    written: &BTreeMap<usize, u64>, first: usize, last: usize,
+    base: usize, copied: &[u64], mut visit: impl FnMut(usize) -> bool,
+) -> bool {
+    let first = first.max(base);
+    let last = last.min(base.saturating_add(copied.len()));
+    if first >= last { return false; }
+    let mut writes = written.range(first..last).peekable();
+    for page in first..last {
+        let old = copied[page - base];
+        let newer = if writes.peek().is_some_and(|entry| *entry.0 == page) {
+            writes.next().is_some_and(|(_, &write)| write > old)
+        } else { false };
+        if (old == 0 || newer) && visit(page) { return true; }
+    }
+    false
+}
+
+#[cfg(test)]
+mod v21_journal_tests {
+    use super::*;
+
+    #[test]
+    fn v21_direct_stale_visit_matches_materialized_reference() {
+        let mut seed = 19u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for _ in 0..2048 {
+            let base = next() % 32;
+            let copied: Vec<u64> = (0..next() % 128).map(|_| (next() % 8) as u64).collect();
+            let writes: BTreeMap<usize, u64> = (0..160).filter_map(|page| {
+                let w = next() % 16;
+                (w != 0 && w % 3 == 0).then_some((page, w as u64))
+            }).collect();
+            let first = next() % 160;
+            let last = first + next() % 160;
+            let expected: Vec<_> = (first..last).filter(|&page| {
+                page.checked_sub(base).and_then(|i| copied.get(i)).is_some_and(|&old|
+                    old == 0 || writes.get(&page).is_some_and(|&w| w > old))
+            }).collect();
+            let mut actual = Vec::new();
+            assert!(!visit_stale(&writes, first, last, base, &copied, |p| {
+                actual.push(p); false
+            }));
+            assert_eq!(actual, expected);
+            assert_eq!(visit_stale(&writes, first, last, base, &copied, |_| true), !expected.is_empty());
+        }
+    }
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the

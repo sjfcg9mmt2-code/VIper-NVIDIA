@@ -4031,9 +4031,14 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
-            None => true,
+        busy.into_iter().any(|(a, e)| {
+            if crate::toggled!("VICTORY_V21_DIRECT_JOURNAL") {
+                return crate::watch::visit_asked_stale(a, e, base, &copied, |_| true).unwrap_or(true);
+            }
+            match crate::watch::asked(a, e) {
+                Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
+                None => true,
+            }
         })
     }
 
@@ -4053,13 +4058,21 @@ impl Shadow {
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut conflicts = Vec::new();
         for (a, e) in busy {
-            match crate::watch::asked(a, e) {
-                Some((_, written)) => {
-                    for page in stale_pages_in(base, &copied, a, e, &written) {
-                        conflicts.push(((page * PAGE).max(a), ((page + 1) * PAGE).min(e)));
+            if crate::toggled!("VICTORY_V21_DIRECT_JOURNAL") {
+                let known = crate::watch::visit_asked_stale(a, e, base, &copied, |page| {
+                    conflicts.push(((page * PAGE).max(a), ((page + 1) * PAGE).min(e)));
+                    false
+                });
+                if known.is_none() { conflicts.push((a, e)); }
+            } else {
+                match crate::watch::asked(a, e) {
+                    Some((_, written)) => {
+                        for page in stale_pages_in(base, &copied, a, e, &written) {
+                            conflicts.push(((page * PAGE).max(a), ((page + 1) * PAGE).min(e)));
+                        }
                     }
+                    None => conflicts.push((a, e)),
                 }
-                None => conflicts.push((a, e)),
             }
         }
         joined(conflicts)
