@@ -7802,7 +7802,11 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let (buffer, data) = if card_steps::stage() > 1 {
+            host.shared_buffer(size)?
+        } else {
+            host.v24_list_upload(size)?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -9680,11 +9684,47 @@ impl Host {
         }
     }
 
+    /// Opt-in large list upload experiment. The original upload resource
+    /// state and deferred ownership are unchanged. Never used for shared
+    /// buffers or scratch. A failed candidate always falls back to UPLOAD.
+    fn v24_list_upload(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        static SUCCESS: AtomicU64 = AtomicU64::new(0);
+        static FALLBACK: AtomicU64 = AtomicU64::new(0);
+        let enabled = *ON.get_or_init(|| std::env::var_os("VICTORY_V24_GPU_UPLOAD").is_some_and(|v| v == "1"));
+        if enabled && (16 * 1024 * 1024..=64 * 1024 * 1024).contains(&size) {
+            let attempts = ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
+            let candidate = if self.mapped_card_memory() {
+                self.upload_buffer_kind(size, D3D12_HEAP_TYPE_GPU_UPLOAD)
+            } else {
+                None
+            };
+            if candidate.is_some() {
+                SUCCESS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                FALLBACK.fetch_add(1, Ordering::Relaxed);
+            }
+            if attempts.is_power_of_two() {
+                tracing::info!(attempts, success = SUCCESS.load(Ordering::Relaxed),
+                    fallback = FALLBACK.load(Ordering::Relaxed), size, "V24 list GPU upload");
+            }
+            if let Some(candidate) = candidate {
+                return Some(candidate);
+            }
+        }
+        self.upload_buffer(size)
+    }
+
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_buffer_kind(size, D3D12_HEAP_TYPE_UPLOAD)
+    }
+
+    fn upload_buffer_kind(&self, size: u64, kind: D3D12_HEAP_TYPE) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_UPLOAD,
+            Type: kind,
             ..Default::default()
         };
         let desc = D3D12_RESOURCE_DESC {
@@ -9716,6 +9756,9 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
+                    if kind == D3D12_HEAP_TYPE_GPU_UPLOAD {
+                        mapped(&self.device)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
