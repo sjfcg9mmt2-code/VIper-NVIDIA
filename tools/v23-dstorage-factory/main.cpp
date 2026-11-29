@@ -7,7 +7,7 @@ int wmain(int argc,wchar_t** argv){
     HMODULE module=LoadLibraryExW(L"dstorage.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!module){std::printf("load error=%lu\n",GetLastError());return 1;}
     wchar_t path[32768]{};GetModuleFileNameW(module,path,32768);
-    std::wprintf(L"loaded=%ls\n",path);
+    std::printf("loaded=%ls\n",path);
     auto factory=reinterpret_cast<decltype(&DStorageGetFactory)>(GetProcAddress(module,"DStorageGetFactory"));
     auto configure=reinterpret_cast<decltype(&DStorageSetConfiguration)>(GetProcAddress(module,"DStorageSetConfiguration"));
     if(!factory||!configure){std::printf("missing export\n");return 2;}
@@ -18,7 +18,7 @@ int wmain(int argc,wchar_t** argv){
         if(FAILED(hr))return 3;
     }
     ComPtr<IDStorageFactory> obj;
-    HRESULT hr=factory(IID_PPV_ARGS(&obj));
+    HRESULT hr=factory(__uuidof(IDStorageFactory),reinterpret_cast<void**>(obj.GetAddressOf()));
     std::printf("factory=0x%08lx\n",(unsigned long)hr);
     if(FAILED(hr))return 4;
     if(!obj)return 5;

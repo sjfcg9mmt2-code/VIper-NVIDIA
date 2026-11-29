@@ -18,8 +18,14 @@ foreach ($version in @('1.3.0','1.4.0-preview2-2606.904')) {
         if (!$header) {throw 'Header missing'}
         Copy-Item -Path (Join-Path $pkg 'native\bin\x64\*.dll') -Destination $out
         Get-ChildItem -Filter *.dll | Get-FileHash | Format-List | Out-File dll-hashes.txt
-        & $cl /nologo /std:c++17 /EHsc /O2 ('/I'+$header.DirectoryName) $src /Fe:factory.exe
-        if ($LASTEXITCODE -ne 0) {throw 'Build failed'}
+        $old=$ErrorActionPreference
+        try {
+            $ErrorActionPreference='Continue'
+            & $cl /nologo /std:c++17 /EHsc /O2 ('/I'+$header.DirectoryName) $src /Fe:factory.exe /link ole32.lib > build.txt 2>&1
+            $buildRc=$LASTEXITCODE
+        } finally { $ErrorActionPreference=$old }
+        Get-Content -LiteralPath build.txt
+        if ($buildRc -ne 0) {throw "Build failed ($buildRc); see build.txt"}
         & .\factory.exe > default.txt
         $rc=$LASTEXITCODE
         Add-Content default.txt "exit=$rc"
