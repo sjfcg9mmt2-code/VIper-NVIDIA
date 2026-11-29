@@ -1557,7 +1557,7 @@ mod v21_scratch_tests {
     #[test]
     fn v21_snapshot_index_matches_linear_best_fit() {
         let mut indexed = Vec::new();
-        let mut reference = Vec::new();
+        let mut reference: Vec<Vec<u8>> = Vec::new();
         let mut state = 17u32;
         for _ in 0..4096 {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -2828,7 +2828,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs};
+    use super::{PIECE, back_piece, changed_runs, dword_runs, join_transfer_gaps, put_changed, word_runs};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
