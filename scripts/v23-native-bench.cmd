@@ -7,7 +7,7 @@ if not exist "%OUT%" mkdir "%OUT%"
 pushd "%OUT%" || exit /b 1
 cl /nologo /std:c++17 /EHsc /O2 "%ROOT%\tools\v23-native-bench\main.cpp" /Fe:native-bench.exe /link d3d12.lib dxgi.lib
 if errorlevel 1 (popd& exit /b 1)
-native-bench.exe > "%OUT%\results.txt" 2>&1
+native-bench.exe %* > "%OUT%\results.txt" 2>&1
 set "RC=%ERRORLEVEL%"
 type "%OUT%\results.txt"
 echo Report: "%OUT%\results.txt"
