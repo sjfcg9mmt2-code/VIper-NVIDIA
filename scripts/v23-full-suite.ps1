@@ -10,20 +10,33 @@ $deps=Join-Path $env:LOCALAPPDATA 'VIper-v23-public-deps'
 New-Item -ItemType Directory -Path $deps -Force | Out-Null
 $log=Join-Path $deps ('setup-'+[Guid]::NewGuid().ToString('N')+'.txt')
 function Note([string]$message) { Write-Host $message; Add-Content -LiteralPath $log -Value $message }
+function Invoke-GitChecked([string[]]$GitArgs) {
+    $output=@(& git.exe @GitArgs 2>&1)
+    $rc=$LASTEXITCODE
+    foreach ($line in $output) { Add-Content -LiteralPath $log -Value ([string]$line) }
+    if ($rc -ne 0) { throw "git exit $rc : $($GitArgs -join ' ')" }
+    return $output
+}
 function Get-Pinned([string]$name,[string]$url,[string]$pin) {
     $path=Join-Path $deps ($name+'-'+$pin.Substring(0,12))
     try {
-        if (!(Test-Path -LiteralPath $path)) {
-            & git.exe clone --no-checkout --filter=blob:none $url $path | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw 'clone failed' }
-            & git.exe -C $path checkout --detach $pin | Out-Host
-            if ($LASTEXITCODE -ne 0) { throw 'checkout failed' }
+        if (Test-Path -LiteralPath $path) {
+            $head=(@(Invoke-GitChecked @('-C',$path,'rev-parse','--verify','HEAD')) -join '').Trim()
+            if ($head -ne $pin) {
+                Note "$name existing HEAD=$head expected=$pin; preserving directory"
+                $path=Join-Path $deps ($name+'-retry-'+[Guid]::NewGuid().ToString('N'))
+            }
         }
-        $head=(& git.exe -C $path rev-parse HEAD | Select-Object -First 1)
-        if ($LASTEXITCODE -ne 0 -or $head -ne $pin) { throw 'pin mismatch; existing checkout left untouched' }
-        & git.exe -C $path diff --quiet HEAD --
-        if ($LASTEXITCODE -ne 0) { throw 'tracked changes; checkout left untouched' }
-        Note "$name ready"
+        if (!(Test-Path -LiteralPath $path)) {
+            $null=Invoke-GitChecked @('init',$path)
+            $null=Invoke-GitChecked @('-C',$path,'remote','add','origin',$url)
+            $null=Invoke-GitChecked @('-C',$path,'fetch','--depth=1','origin',$pin)
+            $null=Invoke-GitChecked @('-C',$path,'checkout','--detach','FETCH_HEAD')
+        }
+        $head=(@(Invoke-GitChecked @('-C',$path,'rev-parse','--verify','HEAD')) -join '').Trim()
+        if ($head -ne $pin) { throw "pin mismatch actual=$head expected=$pin" }
+        $null=Invoke-GitChecked @('-C',$path,'diff','--quiet','HEAD','--')
+        Note "$name ready: $path"
         return $path
     } catch { Note "$name setup failed: $_"; return '' }
 }
@@ -40,8 +53,11 @@ try {
         else { & python.exe -m venv $venv }
         if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
     }
-    & $candidate -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple --extra-index-url https://pypi.nvidia.com 'nvidia-nvcomp-cu13==6.0.0.12' | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'nvCOMP installation failed' }
+    $pipLog=Join-Path $deps 'nvcomp-install.log'
+    & $candidate -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple --extra-index-url https://pypi.nvidia.com 'nvidia-nvcomp-cu13==6.0.0.12' > $pipLog 2>&1
+    $pipRc=$LASTEXITCODE
+    Get-Content -LiteralPath $pipLog | Add-Content -LiteralPath $log
+    if ($pipRc -ne 0) { throw "nvCOMP installation failed (exit $pipRc)" }
     $python=$candidate
     Note 'nvCOMP environment ready'
 } catch { Note "nvCOMP setup failed: $_" }
