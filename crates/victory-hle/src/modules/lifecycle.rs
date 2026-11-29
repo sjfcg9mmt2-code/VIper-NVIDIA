@@ -364,6 +364,9 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         english_input();
     }
+    if message == wm::WM_ACTIVATEAPP && wparam == 0 {
+        super::gameinput::clear_raw_focus();
+    }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
         wm::WM_ACTIVATE => capture_mouse(hwnd, wparam & 0xffff != wm::WA_INACTIVE as usize),

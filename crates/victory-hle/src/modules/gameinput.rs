@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -24,6 +24,12 @@ use crate::{HleExport, HleModule};
 // PS5 pads (DualSense, DualSense Edge) read straight from HID, USB or Bluetooth (from AnyXboxX's VIctory copy).
 #[cfg(any(windows, test))]
 mod dualsense;
+
+#[cfg(windows)]
+mod raw_input;
+
+#[cfg(windows)]
+pub(super) fn clear_raw_focus() { raw_input::clear_focus(); }
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -384,6 +390,7 @@ struct Slot {
     connected: bool,
     sequence: u64,
     history: VecDeque<Ref>,
+    history_limit: usize,
 }
 
 struct State {
@@ -403,6 +410,7 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    raw_native: AtomicBool,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -435,6 +443,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            raw_native: AtomicBool::new(false),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -457,6 +466,8 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
+        #[cfg(windows)]
+        raw_input::start(hub);
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(POLL);
@@ -472,12 +483,19 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        #[cfg(windows)]
+        raw_input::refresh_focus(self);
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            let mouse = if self.raw_native.load(Ordering::Acquire) { None } else { source.mouse() };
+            (pads, source.keys(), mouse)
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = {
+            let mut state = self.state();
+            let raw_native = self.raw_native.load(Ordering::Acquire);
+            state.poll(&self.devices, self.one_pad, pads, keys, mouse, raw_native)
+        };
         self.deliver(events);
     }
 
@@ -524,14 +542,19 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
+        raw_native: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        if !raw_native {
+            self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        }
         if one_pad {
             let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            if !raw_native {
+                self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            }
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
@@ -540,7 +563,9 @@ impl State {
         }
         let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        if !raw_native {
+            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        }
         events
     }
 
@@ -561,7 +586,7 @@ impl State {
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
             slot.sequence += 1;
-            if slot.history.len() == HISTORY {
+            while slot.history.len() >= slot.history_limit.max(HISTORY) {
                 slot.history.pop_front();
             }
             slot.history.push_back(Ref::new(Reading {
@@ -673,6 +698,10 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    #[cfg(windows)]
+    if kind & (KEYBOARD_KIND | MOUSE_KIND) != 0 {
+        raw_input::refresh_focus(hub);
+    }
     let state = hub.state();
     let newest = |i: usize| {
         state.slots[i]
