@@ -1,7 +1,11 @@
 param()
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
-$dir = Join-Path (Get-Location) ('V20-validation-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$repoRoot = (Get-Location).Path
+$reportRoot = Join-Path (Split-Path -Parent $repoRoot) 'V20-Reports'
+New-Item -ItemType Directory -Path $reportRoot -Force | Out-Null
+$dir = Join-Path $reportRoot ('V20-validation-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + $PID)
+Write-Host "Validation reports: $dir"
 New-Item -ItemType Directory -Path $dir | Out-Null
 $steps = @(
     @{name='check'; args=@('check','--locked','--workspace')},
@@ -12,6 +16,7 @@ $steps = @(
 )
 $results = @()
 foreach ($step in $steps) {
+    Write-Host ('Running ' + $step.name + ' ...')
     $log = Join-Path $dir ($step.name + '.log')
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $arguments = $step.args
@@ -23,4 +28,5 @@ foreach ($step in $steps) {
 }
 $failed = @($results | Where-Object {$_.exit_code -ne 0}).Count
 Compress-Archive -Path (Join-Path $dir '*') -DestinationPath ($dir + '.zip')
+Write-Host ('Results archive: ' + $dir + '.zip')
 if ($failed -gt 0) { exit 1 }
