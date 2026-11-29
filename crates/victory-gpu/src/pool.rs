@@ -245,7 +245,7 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || align == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
             return None;
         }
         self.rested(now);
@@ -781,6 +781,18 @@ mod tests {
                 assert_eq!(oldest_fitting(&pool.blocks, len, align), expected);
             }
         }
+    }
+
+    #[test]
+    fn v20_pool_invalid_request_never_allocates() {
+        let mut pool: Pool<u32> = Pool::new(2);
+        let calls = std::cell::Cell::new(0);
+        let make = || { calls.set(calls.get() + 1); Some(1) };
+        assert!(pool.take(4096, 0, 0, make).is_none());
+        assert!(pool.take(0, 4096, 0, make).is_none());
+        assert_eq!(calls.get(), 0);
+        assert!(pool.take(4096, 4096, 0, make).is_some());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
