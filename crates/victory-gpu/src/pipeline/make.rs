@@ -37,6 +37,8 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    recovered: OnceLock<Option<HostPipeline>>,
+    retry_started: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -170,6 +172,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            recovered: OnceLock::new(),
+            retry_started: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -177,6 +181,40 @@ impl Pending {
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    fn host_pipeline(&self) -> Option<&HostPipeline> {
+        self.made.get().and_then(Option::as_ref)
+            .or_else(|| self.recovered.get().and_then(Option::as_ref))
+    }
+
+    fn retry_host_rejection(self: &Arc<Self>) {
+        if !v20_retry_enabled() || !matches!(self.made.get(), Some(None))
+            || self.shaders.iter().any(|s| matches!(s.translated.get(), Some(None)))
+            || self.retry_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Bounded concurrent retry work, with no retry of permanent shader
+        // translation failures. Keep the original cell immutable so existing
+        // borrowed host pipelines remain valid.
+        if V20_RETRY_ACTIVE.fetch_add(1, Ordering::AcqRel) >= 2 {
+            V20_RETRY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            self.retry_started.store(false, Ordering::Release);
+            return;
+        }
+        let p = self.clone();
+        if std::thread::Builder::new().name("v20-pso-retry".into()).spawn(move || {
+            struct Slot;
+            impl Drop for Slot {
+                fn drop(&mut self) { V20_RETRY_ACTIVE.fetch_sub(1, Ordering::AcqRel); }
+            }
+            let _slot = Slot;
+            let result = p.recovered.get_or_init(|| HostPipeline::new(&p.shaders, p.graphics.as_deref()));
+            tracing::info!(key = %p.key, recovered = result.is_some(), "V20 host pipeline retry");
+        }).is_err() {
+            V20_RETRY_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            self.retry_started.store(false, Ordering::Release);
+        }
     }
 
     fn make(&self) {
@@ -202,6 +240,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
         return Some(format!("left out on purpose: {why}"));
     }
+    if p.host_pipeline().is_some() { return None; }
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
@@ -267,6 +306,13 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 // Missing host requests after the wait budget: pending, translation failed,
 // other host rejection. Requests are not necessarily individual draw calls.
+static V20_RETRY_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+fn v20_retry_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V20_PSO_RETRY").is_some_and(|v| v == "1"))
+}
+
 static V20_MISSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn v20_census() -> bool {
@@ -304,6 +350,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
+    if let Some(host) = p.host_pipeline() { return Some(host); }
+    p.retry_host_rejection();
     match p.made.get() {
         Some(Some(host)) => Some(host),
         state => {
@@ -327,7 +375,8 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
         return false;
     }
     p.make();
-    p.made.get().is_some_and(|made| made.is_some())
+    p.retry_host_rejection();
+    p.host_pipeline().is_some()
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
