@@ -10188,10 +10188,10 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
-        let mut halves = Vec::new();
-        for high in [false, true] {
-            let mut xs = Vec::new();
-            for k in 0..n {
+        let mut halves = [None; 2];
+        for (half, high) in halves.iter_mut().zip([false, true]) {
+            let mut operands = [None; 3];
+            for (k, slot) in operands[..n].iter_mut().enumerate() {
                 let h = if op == "fmac_f16" {
                     self.fmac_half(inst, k, high)?
                 } else {
@@ -10206,11 +10206,14 @@ impl<'a> Lower<'a> {
                         let z = self.s.m.f32(0x8000_0000);
                         f = self.s.m.bin(c, Bin::Sub, z, f);
                     }
-                    xs.push(f);
+                    *slot = Some(f);
                 } else {
-                    xs.push(h);
+                    *slot = Some(h);
                 }
             }
+            let [Some(first), Some(second), third] = operands else { unreachable!() };
+            let mut values = [first, second, third.unwrap_or(second)];
+            let xs = &mut values[..n];
             let r = if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
@@ -10232,7 +10235,7 @@ impl<'a> Lower<'a> {
                     l.s.m.bin(c, Bin::AShr, t, k16)
                 };
                 if op.ends_with("_i16") {
-                    for x in &mut xs {
+                    for x in xs.iter_mut() {
                         *x = sext(self, *x);
                     }
                 }
@@ -10272,11 +10275,12 @@ impl<'a> Lower<'a> {
                 }
             };
             let m = self.s.m.i32(0xFFFF);
-            halves.push(self.s.m.bin(c, Bin::And, r, m));
+            *half = Some(self.s.m.bin(c, Bin::And, r, m));
         }
+        let [Some(low), Some(high)] = halves else { unreachable!() };
         let k16 = self.s.m.i32(16);
-        let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
-        let r = self.s.m.bin(c, Bin::Or, halves[0], hi);
+        let hi = self.s.m.bin(c, Bin::Shl, high, k16);
+        let r = self.s.m.bin(c, Bin::Or, low, hi);
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a packed result outside a VGPR");
         };
