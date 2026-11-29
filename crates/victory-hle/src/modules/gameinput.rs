@@ -1697,6 +1697,33 @@ mod tests {
     }
 
     #[test]
+    fn native_readings_survive_legacy_poll_and_preserve_scroll_directions() {
+        let (hub, host) = fake();
+        let expected = MouseState { position_x: 17, wheel_y: 0, ..Default::default() };
+        {
+            let mut state = hub.state();
+            state.slots[MOUSE].history_limit = 8192;
+            let mut events = Vec::new();
+            let at = now();
+            state.update(&hub.devices, KEYBOARD, Some(Value::Keys(vec![key(b'W')])), at, &mut events);
+            state.update(&hub.devices, MOUSE, Some(Value::Mouse(MouseState { wheel_y: 120, ..expected })), at, &mut events);
+            state.update(&hub.devices, MOUSE, Some(Value::Mouse(expected)), at, &mut events);
+            hub.raw_native.store(true, Ordering::Release);
+        }
+        {
+            let mut fake = host.lock().unwrap();
+            fake.keys = vec![key(b'Q')];
+            fake.mouse = Some(MouseState { position_x: 99, ..Default::default() });
+        }
+        hub.poll();
+        let state = hub.state();
+        assert!(state.slots[KEYBOARD].history.back().is_some_and(|r| r.value == Value::Keys(vec![key(b'W')])));
+        let history = &state.slots[MOUSE].history;
+        assert!(history.back().is_some_and(|r| r.value == Value::Mouse(expected)));
+        assert!(history.iter().any(|r| r.value == Value::Mouse(MouseState { wheel_y: 120, ..expected })));
+    }
+
+    #[test]
     fn mouse_readings_connect_and_disconnect_in_both_pad_modes() {
         for one_pad in [false, true] {
             let (hub, host) = fake_with(one_pad);
