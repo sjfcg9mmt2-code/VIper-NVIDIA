@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "baseline": "bd8ceb1e1cc74fe7ce400fe13ceea7fc601af1cf",
+  "policy": "Public references only; no automatic downloads, SDK redistribution, or runtime linkage. Synthetic or authorised workloads only.",
+  "dependencies": [
+    {
+      "repository": "GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator",
+      "role": "allocator",
+      "sha": "600949266be004553f74c9ef809384380a9d44cf",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "NVIDIA-RTX/NVRHI",
+      "role": "resource abstraction",
+      "sha": "648f745142a929a1a61c91799a3be1f6969bbcf8",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "NVIDIA-RTX/NRI",
+      "role": "alternative abstraction",
+      "sha": "60af684316083f403b64317699bd01b821fbdcb2",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "microsoft/DirectStorage",
+      "role": "storage benchmark",
+      "sha": "9352da00f98764ac9f2768e424dacc2cac7cd66d",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "microsoft/DirectXShaderCompiler",
+      "role": "standard shader validation",
+      "sha": "2600ae89a6153302421b13b4db7d3bd1bd0d9385",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "microsoft/DirectXTex",
+      "role": "texture reference",
+      "sha": "a8e5dbf42909aeeb9fcf9c2ae399ae3c06737379",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "HansKristian-Work/vkd3d-proton",
+      "role": "Vulkan reference",
+      "sha": "71cae091b06571e51446cf2a937f0b04c237c04d",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "HansKristian-Work/dxil-spirv",
+      "role": "standard shader reference",
+      "sha": "4096eb8d2872922951ec7bf6ceca7a8e74032e19",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "ebiggers/libdeflate",
+      "role": "CPU codec",
+      "sha": "d9561232b4c1495e905b39640381e5ebd0e5275a",
+      "status": "reference-only; license and build review pending"
+    },
+    {
+      "repository": "microsoft/D3D12TranslationLayer",
+      "role": "translation reference",
+      "sha": "81f92db74cfc8d358db7c77d71ee88caab2eef75",
+      "status": "reference-only; license and build review pending"
+    }
+  ]
+}
