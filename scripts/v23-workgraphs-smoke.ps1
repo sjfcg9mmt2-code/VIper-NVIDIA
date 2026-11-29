@@ -34,6 +34,7 @@ for ($i=0;$i -lt 3;$i++) {
     $stderr=Join-Path $run ("run-{0}.stderr.log" -f $i)
     $sw=[Diagnostics.Stopwatch]::StartNew()
     $p=Start-Process -FilePath $exe -WorkingDirectory $dir -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+    $null=$p.Handle
     if (!$p.WaitForExit(120000)) {
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         throw "Sample timed out; possible upstream synchronization issue. Inspect $run."

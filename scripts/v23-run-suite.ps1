@@ -8,6 +8,7 @@ param(
     [string]$VulkanInfoPath,
     [switch]$RestoreAndBuild,
     [string]$SetupLog,
+    [switch]$OutstandingOnly,
     [ValidateRange(60,7200)][int]$TimeoutSeconds=900
 )
 $ErrorActionPreference='Stop'
@@ -67,6 +68,7 @@ $hasVk=[bool]($VulkanInfoPath -or (Get-Command vulkaninfo.exe -CommandType Appli
 $noCl=if($hasCl){''}else{'x64 VS compiler not on PATH'}
 $buildSwitch=if($RestoreAndBuild){' -RestoreAndBuild'}else{''}
 Step 'inventory' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-host-inventory.ps1'))+" -OutputPath "+(Quote-PS (Join-Path $run 'inventory.json')))
+if (!$OutstandingOnly) {
 Step 'native-allocation' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-native-bench.cmd'))+" --allocation") $noCl
 Step 'native-transfer' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-native-bench.cmd'))+" --transfer") $noCl
 Step 'resident-compute' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-compute-bench.cmd'))) $noCl
@@ -75,11 +77,14 @@ $dxcArg=if($DxcPath){' -DxcPath '+(Quote-PS $DxcPath)}else{''}
 Step 'shader-pipeline' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-shader-bench.ps1'))+$dxcArg) $shaderSkip
 $maSkip=if(!$hasCl){$noCl}elseif(!$D3D12MAPath){'No approved D3D12MA checkout supplied'}else{''}
 Step 'd3d12ma' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-d3d12ma-bench.cmd'))+" "+(Quote-PS $D3D12MAPath)) $maSkip
+}
 Step 'directstorage' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-dstorage-bench.ps1'))+" -Checkout "+(Quote-PS $DirectStoragePath)+$buildSwitch) $(if(!$DirectStoragePath){'No approved DirectStorage checkout supplied'}else{''})
 Step 'nvcomp' ("& "+(Quote-PS $NvcompPython)+" "+(Quote-PS (Join-Path $root 'tools\v23-nvcomp-bench\bench.py'))) $(if(!$NvcompPython){'No approved nvCOMP Python environment supplied'}else{''})
 Step 'workgraphs' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-workgraphs-smoke.ps1'))+" -Checkout "+(Quote-PS $WorkGraphsPath)+$buildSwitch) $(if(!$WorkGraphsPath){'No approved Work Graphs checkout supplied'}else{''})
+if (!$OutstandingOnly) {
 $vkArg=if($VulkanInfoPath){' -VulkanInfoPath '+(Quote-PS $VulkanInfoPath)}else{''}
 Step 'vulkan-inventory' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-vulkan-inventory.ps1'))+" -OutputDirectory "+(Quote-PS (Join-Path $run 'vulkan'))+$vkArg) $(if(!$hasVk){'vulkaninfo unavailable'}else{''})
+}
 # Collect small nested reports without copying generated binaries or corpora.
 foreach ($name in @('shader-pipeline','directstorage','workgraphs')) {
     $outer=Join-Path $run ($name+'.log')

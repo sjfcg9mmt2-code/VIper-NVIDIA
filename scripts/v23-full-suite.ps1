@@ -40,32 +40,79 @@ function Get-Pinned([string]$name,[string]$url,[string]$pin) {
         return $path
     } catch { Note "$name setup failed: $_"; return '' }
 }
-$ma=Get-Pinned 'D3D12MA' 'https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator.git' '600949266be004553f74c9ef809384380a9d44cf'
 $ds=Get-Pinned 'DirectStorage' 'https://github.com/microsoft/DirectStorage.git' '9352da00f98764ac9f2768e424dacc2cac7cd66d'
 $wg=Get-Pinned 'WorkGraphs' 'https://github.com/microsoft/DirectX-Graphics-Samples.git' '68a2b1e97f71642924e74c7757ca21756ad221b5'
+# Local, signed Microsoft NuGet CLI; never change machine PATH.
+try {
+    $nuget=Get-Command nuget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$nuget) {
+        $bin=Join-Path $deps 'nuget-6.12.1'
+        New-Item -ItemType Directory -Path $bin -Force | Out-Null
+        $exe=Join-Path $bin 'nuget.exe'
+        if (!(Test-Path -LiteralPath $exe)) {
+            [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+            $tmp=Join-Path $bin ('download-'+[Guid]::NewGuid().ToString('N')+'.exe')
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://dist.nuget.org/win-x86-commandline/v6.12.1/nuget.exe' -OutFile $tmp
+            $sig=Get-AuthenticodeSignature -LiteralPath $tmp
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation(?:,|$)') { throw 'NuGet signature verification failed' }
+            Move-Item -LiteralPath $tmp -Destination $exe
+        }
+        $sig=Get-AuthenticodeSignature -LiteralPath $exe
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation(?:,|$)') { throw 'Cached NuGet signature invalid' }
+        $env:PATH=$bin+';'+$env:PATH
+        Note "NuGet SHA256: $((Get-FileHash -LiteralPath $exe).Hash)"
+    }
+    Note 'NuGet ready'
+} catch { Note "NuGet setup failed: $_" }
 $python=''
 try {
-    $venv=Join-Path $deps 'nvcomp-6.0.0.12'
+    function Find-Python312 {
+        $launcher=Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($launcher) {
+            $old=$ErrorActionPreference
+            try {
+                $ErrorActionPreference='Continue'
+                $out=@(& $launcher.Source -3.12 -c "import sys,struct; assert sys.version_info[:2]==(3,12) and struct.calcsize('P')==8; print(sys.executable)" 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $out.Count -eq 1 -and (Test-Path -LiteralPath $out[0])) { return $out[0] }
+            } finally { $ErrorActionPreference=$old }
+        }
+        $default=Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
+        if (Test-Path -LiteralPath $default) { return $default }
+        return ''
+    }
+    $py312=Find-Python312
+    if (!$py312) {
+        $winget=Get-Command winget.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        Note 'Installing Python 3.12 alongside existing Python using Windows Package Manager'
+        & $winget.Source install --id Python.Python.3.12 --exact --source winget --scope user --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Python install failed: $LASTEXITCODE" }
+        $py312=Find-Python312
+        if (!$py312) { throw 'Python 3.12 not discoverable; reopen CMD and retry' }
+    }
+    & $py312 -c "import sys,struct; assert sys.version_info[:2]==(3,12) and struct.calcsize('P')==8"
+    if ($LASTEXITCODE -ne 0) { throw 'Expected 64-bit Python 3.12' }
+    $venv=Join-Path $deps 'nvcomp-6.0.0.12-py312'
     $candidate=Join-Path $venv 'Scripts\python.exe'
     if (!(Test-Path -LiteralPath $candidate)) {
-        $py=Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($py) { & $py.Source -3 -m venv $venv }
-        else { & python.exe -m venv $venv }
+        & $py312 -m venv $venv
         if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
     }
-    $pipLog=Join-Path $deps 'nvcomp-install.log'
-    & $candidate -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple --extra-index-url https://pypi.nvidia.com 'nvidia-nvcomp-cu13==6.0.0.12' > $pipLog 2>&1
-    $pipRc=$LASTEXITCODE
+    & $candidate -c "import sys,struct; assert sys.version_info[:2]==(3,12) and struct.calcsize('P')==8"
+    if ($LASTEXITCODE -ne 0) { throw 'Wrong venv Python version' }
+    $pipLog=Join-Path $deps 'nvcomp-py312-install.log'
+    $old=$ErrorActionPreference
+    try {
+        $ErrorActionPreference='Continue'
+        & $candidate -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple --extra-index-url https://pypi.nvidia.com 'nvidia-nvcomp-cu13==6.0.0.12' > $pipLog 2>&1
+        $pipRc=$LASTEXITCODE
+    } finally { $ErrorActionPreference=$old }
     Get-Content -LiteralPath $pipLog | Add-Content -LiteralPath $log
     if ($pipRc -ne 0) { throw "nvCOMP installation failed (exit $pipRc)" }
     $python=$candidate
-    Note 'nvCOMP environment ready'
+    Note 'nvCOMP Python 3.12 environment ready'
 } catch { Note "nvCOMP setup failed: $_" }
-$nuget=Get-Command nuget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if (!$nuget) { Note 'nuget.exe missing on PATH: DirectStorage and Work Graphs build steps may fail. No unverified executable downloaded.' }
 Note "Setup log: $log"
-$arguments=@{RestoreAndBuild=$true;TimeoutSeconds=3600;SetupLog=$log}
-if ($ma) {$arguments.D3D12MAPath=$ma}
+$arguments=@{RestoreAndBuild=$true;TimeoutSeconds=3600;SetupLog=$log;OutstandingOnly=$true}
 if ($ds) {$arguments.DirectStoragePath=$ds}
 if ($wg) {$arguments.WorkGraphsPath=$wg}
 if ($python) {$arguments.NvcompPython=$python}
