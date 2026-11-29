@@ -4,6 +4,12 @@ param(
     [ValidateSet('baseline','retire','geometry','repair','all','v113','v114','v115','v116','v117','v118','v119')][string]$Stage = 'geometry',
     [switch]$InputCandidate,
     [switch]$LegacyInput,
+    [switch]$PcControls,
+    [ValidateSet('Keys','Camera','Buttons','Wheel')][string[]]$DisablePc = @(),
+    [ValidateRange(0.1,10.0)][double]$MouseSensitivity = 1.0,
+    [switch]$InvertMouseY,
+    [ValidateSet('left','right','up','down','lb','rb','none')][string]$WheelUp = 'right',
+    [ValidateSet('left','right','up','down','lb','rb','none')][string]$WheelDown = 'left',
     [switch]$FineOwnership,
     [switch]$Lighting,
     [switch]$ShadowFilter,
@@ -113,6 +119,7 @@ $more = @{
     VICTORY_JOIN_LISTS = $(if ($Stage -eq 'v119' -and 'BatchBoost' -notin $DisableV119 -and 'Submission' -notin $DisableV118) { '80' } elseif ($Stage -in @('v118','v119') -and 'Submission' -notin $DisableV118) { '64' } else { '48' })
     VICTORY_V11_REPAIR_UNREADABLE = $(if ($Stage -eq 'repair') { '1' } else { '0' })
 }
+if ($PcControls -and (-not $InputCandidate -or $LegacyInput)) { throw '-PcControls requires native -InputCandidate.' }
 if ($LegacyInput -and -not $InputCandidate) { throw '-LegacyInput requires -InputCandidate.' }
 if ($InputCandidate) {
     # Carry the previously requested V21 switches explicitly through the inner launcher.
@@ -125,6 +132,13 @@ if ($InputCandidate) {
     $more.VICTORY_RAW_INPUT_DIAGNOSTICS = $raw
     $more.VICTORY_MOUSE_CAPTURE = '1'
     $more.VICTORY_MOUSE_WARP = '0'
+    foreach ($feature in @('Keys','Camera','Buttons','Wheel')) {
+        $more[('VICTORY_PC_' + $feature.ToUpperInvariant())] = if ($PcControls -and $feature -notin $DisablePc) { '1' } else { '0' }
+    }
+    $more.VICTORY_PC_SENSITIVITY = $MouseSensitivity.ToString([Globalization.CultureInfo]::InvariantCulture)
+    $more.VICTORY_PC_INVERT_Y = if ($InvertMouseY) { '1' } else { '0' }
+    $more.VICTORY_PC_WHEEL_UP = $WheelUp
+    $more.VICTORY_PC_WHEEL_DOWN = $WheelDown
     if ($env:VICTORY_RAW_BINDINGS) { $more.VICTORY_RAW_BINDINGS = $env:VICTORY_RAW_BINDINGS }
 }
 if ($more.VICTORY_V11_FINE_OWNERSHIP -eq '1' -and $more.VICTORY_V11_STRICT_GEOMETRY -ne '1') { throw 'Fine ownership requires strict geometry.' }

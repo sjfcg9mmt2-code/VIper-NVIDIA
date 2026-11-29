@@ -182,6 +182,24 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// Optional general PC-style controller profile. These are controller buttons,
+/// not application-specific semantic actions.
+fn pc_keyboard_pad(keys: &[KeyState]) -> PadState {
+    let on = |vk| keys.iter().any(|k| k.virtual_key == vk);
+    let axis = |positive, negative| f32::from(u8::from(on(positive))) - f32::from(u8::from(on(negative)));
+    let buttons = [(0x1B, MENU), (b'M', VIEW), (0x20, A), (0xA0, A),
+        (0xA2, B), (b'R', X), (b'F', Y), (0x09, LEFT_SHOULDER),
+        (b'Q', LEFT_SHOULDER), (b'E', RIGHT_SHOULDER), (0x0D, A),
+        (0x08, B), (0x26, UP), (0x28, DOWN), (0x25, LEFT), (0x27, RIGHT)];
+    PadState {
+        buttons: buttons.into_iter().filter(|(vk, _)| on(*vk)).fold(0, |all, (_, bit)| all | bit),
+        left_x: axis(b'D', b'A'), left_y: axis(b'W', b'S'),
+        right_x: axis(b'L', b'J'), right_y: axis(b'I', b'K'),
+        left_trigger: f32::from(u8::from(on(b'Z'))),
+        right_trigger: f32::from(u8::from(on(b'C'))),
+    }
+}
+
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -398,6 +416,8 @@ struct State {
     // Last physical-controller sample, used by the opt-in event-driven keyboard fallback.
     host_pads: [Option<PadState>; PADS],
     raw_pad: bool,
+    raw_pc_keys: bool,
+    raw_mouse_pad: PadState,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -451,6 +471,8 @@ impl Hub {
                 slots: Default::default(),
                 host_pads: [None; PADS],
                 raw_pad: false,
+                raw_pc_keys: false,
+                raw_mouse_pad: PadState::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -581,10 +603,12 @@ impl State {
     }
 
     fn native_keyboard_pad(&self) -> PadState {
-        match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+        let keyboard = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            Some(Value::Keys(keys)) if self.raw_pc_keys => pc_keyboard_pad(keys),
             Some(Value::Keys(keys)) => fallback(keys),
             _ => PadState::default(),
-        }
+        };
+        merged(keyboard, self.raw_mouse_pad)
     }
 
     /// Publish the keyboard-driven pad at the same time as a native key change.
@@ -1763,6 +1787,27 @@ mod tests {
         let history = &state.slots[MOUSE].history;
         assert!(history.back().is_some_and(|r| r.value == Value::Mouse(expected)));
         assert!(history.iter().any(|r| r.value == Value::Mouse(MouseState { wheel_y: 120, ..expected })));
+    }
+
+    #[test]
+    fn pc_profile_and_mouse_merge_are_independent_of_legacy_poll() {
+        let (hub, host) = fake_with(true);
+        {
+            let mut state = hub.state();
+            state.raw_pad = true;
+            state.raw_pc_keys = true;
+            state.raw_mouse_pad = PadState { right_x: 0.5, left_trigger: 1.0, ..Default::default() };
+            let mut events = Vec::new();
+            let at = now();
+            state.update(&hub.devices, KEYBOARD, Some(Value::Keys(vec![key(b'W'), key(0x20), key(b'R')])), at, &mut events);
+            state.raw_pad_changed(&hub.devices, true, at, &mut events);
+        }
+        hub.raw_native.store(true, Ordering::Release);
+        host.lock().unwrap().keys = vec![key(b'Q')];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState { buttons: A | X, left_y: 1.0, right_x: 0.5, left_trigger: 1.0, ..Default::default() });
+        release(r);
     }
 
     #[test]

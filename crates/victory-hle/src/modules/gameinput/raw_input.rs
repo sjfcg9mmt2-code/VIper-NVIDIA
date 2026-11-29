@@ -1,5 +1,6 @@
 //! Opt-in foreground-only native input for general GameInput consumers.
-use super::{Hub, KeyState, MouseState, Value, KEYBOARD, MOUSE, HISTORY, lock, now};
+use super::{Hub, KeyState, MouseState, PadState, Value, KEYBOARD, MOUSE, HISTORY, lock, now};
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -57,6 +58,108 @@ impl Bindings {
     fn logical(&self, key: u8) -> u8 { self.0[key as usize] }
 }
 
+// A relative mouse reports displacement; a controller reports angular velocity.
+// Accumulate bounded impulses and decay in real time, not in rendered frames.
+#[derive(Clone, Copy, Default)]
+struct PcOptions {
+    keys: bool,
+    camera: bool,
+    buttons: bool,
+    wheel: bool,
+    sensitivity: f32,
+    invert_y: bool,
+    wheel_up: u32,
+    wheel_down: u32,
+}
+impl PcOptions {
+    fn from_env() -> Self {
+        let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+        let action = |name, default| {
+            match std::env::var(name).ok().as_deref() {
+                Some("left") => super::LEFT,
+                Some("right") => super::RIGHT,
+                Some("up") => super::UP,
+                Some("down") => super::DOWN,
+                Some("lb") => super::LEFT_SHOULDER,
+                Some("rb") => super::RIGHT_SHOULDER,
+                Some("none") => 0,
+                _ => default,
+            }
+        };
+        Self {
+            keys: enabled("VICTORY_PC_KEYS"), camera: enabled("VICTORY_PC_CAMERA"),
+            buttons: enabled("VICTORY_PC_BUTTONS"), wheel: enabled("VICTORY_PC_WHEEL"),
+            sensitivity: std::env::var("VICTORY_PC_SENSITIVITY").ok()
+                .and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.1 && *v <= 10.0).unwrap_or(1.0),
+            invert_y: enabled("VICTORY_PC_INVERT_Y"),
+            wheel_up: action("VICTORY_PC_WHEEL_UP", super::RIGHT),
+            wheel_down: action("VICTORY_PC_WHEEL_DOWN", super::LEFT),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PcMouse {
+    options: PcOptions,
+    x: f32,
+    y: f32,
+    last: u64,
+    wheel_queue: VecDeque<u32>,
+    wheel_button: u32,
+    wheel_deadline: u64,
+}
+impl PcMouse {
+    fn advance(&mut self, at: u64) {
+        // Time constant 24 ms; hard neutral after 120 ms of inactivity.
+        let elapsed = at.saturating_sub(self.last);
+        let decay = if elapsed >= 120_000 { 0.0 } else { (-((elapsed as f32) / 24_000.0)).exp() };
+        self.x *= decay;
+        self.y *= decay;
+        if self.x.abs() < 0.015 { self.x = 0.0; }
+        if self.y.abs() < 0.015 { self.y = 0.0; }
+        self.last = at;
+        // Timed press and gap are separate so consecutive notches are not coalesced.
+        if at >= self.wheel_deadline {
+            if self.wheel_button != 0 {
+                self.wheel_button = 0;
+                self.wheel_deadline = at.saturating_add(40_000);
+            } else if let Some(button) = self.wheel_queue.pop_front() {
+                self.wheel_button = button;
+                self.wheel_deadline = at.saturating_add(60_000);
+            }
+        }
+    }
+    fn motion(&mut self, dx: i32, dy: i32, steps: i64, at: u64) {
+        self.advance(at);
+        if self.options.camera {
+            let scale = self.options.sensitivity * 0.035;
+            self.x = (self.x + dx as f32 * scale).clamp(-1.0, 1.0);
+            let sign = if self.options.invert_y { 1.0 } else { -1.0 };
+            self.y = (self.y + dy as f32 * scale * sign).clamp(-1.0, 1.0);
+        }
+        if self.options.wheel && steps != 0 {
+            let button = if steps > 0 { self.options.wheel_up } else { self.options.wheel_down };
+            if button != 0 {
+                for _ in 0..steps.unsigned_abs().min(32) {
+                    if self.wheel_queue.len() < 32 { self.wheel_queue.push_back(button); }
+                }
+                self.advance(at);
+            }
+        }
+    }
+    fn output(&self, buttons: u32) -> PadState {
+        PadState {
+            right_x: self.x, right_y: self.y, buttons: self.wheel_button,
+            left_trigger: f32::from(u8::from(self.options.buttons && buttons & 2 != 0)),
+            right_trigger: f32::from(u8::from(self.options.buttons && buttons & 1 != 0)),
+            ..Default::default()
+        }
+    }
+    fn clear(&mut self) {
+        *self = Self { options: self.options, ..Default::default() };
+    }
+}
+
 struct Capture {
     bindings: Bindings,
     keys: [Option<KeyState>; 256],
@@ -70,12 +173,20 @@ struct Capture {
     max_ns: u64,
     report: Instant,
     diagnostics: bool,
+    pc: PcMouse,
+    keyboard_packets: u64,
+    mouse_packets: u64,
+    pad_changes: u64,
+    motion_packets: u64,
+    button_changes: u64,
 }
 impl Capture {
     fn new(bindings: Bindings, diagnostics: bool) -> Self {
         Self { bindings, keys: [None; 256], mouse: MouseState::default(),
             remainder: 0, next: 0, previous: 0, packets: 0, errors: 0,
-            total_ns: 0, max_ns: 0, report: Instant::now(), diagnostics }
+            total_ns: 0, max_ns: 0, report: Instant::now(), diagnostics,
+            pc: PcMouse::default(), keyboard_packets: 0, mouse_packets: 0,
+            pad_changes: 0, motion_packets: 0, button_changes: 0 }
     }
     fn keys(&self) -> Vec<KeyState> { self.keys.iter().flatten().copied().collect() }
     fn key(&mut self, physical: u8, scan: u32, down: bool) -> bool {
@@ -94,6 +205,8 @@ impl Capture {
         let total = self.remainder + i64::from(wheel);
         let steps = total / 120;
         self.remainder = total % 120;
+        self.pc.motion(dx, dy, steps, now());
+        if dx != 0 || dy != 0 { self.motion_packets = self.motion_packets.saturating_add(1); }
         if steps > 0 { self.next = self.next.saturating_add(steps as u64); }
         if steps < 0 { self.previous = self.previous.saturating_add((-steps) as u64); }
     }
@@ -103,7 +216,9 @@ impl Capture {
         }
     }
     fn clear(&mut self) -> bool {
-        let changed = self.mouse.buttons != 0 || self.keys.iter().any(Option::is_some);
+        let changed = self.mouse.buttons != 0 || self.keys.iter().any(Option::is_some)
+            || self.pc.output(self.mouse.buttons) != PadState::default() || !self.pc.wheel_queue.is_empty();
+        self.pc.clear();
         self.keys.fill(None);
         self.mouse.buttons = 0;
         self.remainder = 0;
@@ -121,11 +236,19 @@ impl Capture {
         let mean_us = self.total_ns as f64 / self.packets.max(1) as f64 / 1000.0;
         tracing::info!(packets = self.packets, errors = self.errors, mean_us,
             max_us = self.max_ns as f64 / 1000.0, wheel_up = self.next, wheel_down = self.previous,
+            keyboard_packets = self.keyboard_packets, mouse_packets = self.mouse_packets,
+            motion_packets = self.motion_packets, button_changes = self.button_changes, pad_changes = self.pad_changes,
+            stick_x = self.pc.x, stick_y = self.pc.y,
             "raw input publication (not input-to-display latency)");
         self.report = Instant::now();
         self.packets = 0;
         self.total_ns = 0;
         self.max_ns = 0;
+        self.keyboard_packets = 0;
+        self.mouse_packets = 0;
+        self.motion_packets = 0;
+        self.button_changes = 0;
+        self.pad_changes = 0;
     }
 }
 
@@ -145,22 +268,33 @@ fn allowed() -> bool {
 }
 
 /// CAPTURE is held by caller. Callback invocation stays on the old pad poll.
-fn publish(hub: &Hub, capture: &Capture, keys: bool, mouse: bool) {
+fn publish(hub: &Hub, capture: &mut Capture, keys: bool, mouse: bool) {
     let mut state = hub.state();
     let mut events = Vec::new();
     let at = now();
     if keys {
         state.update(&hub.devices, KEYBOARD, Some(Value::Keys(capture.keys())), at, &mut events);
-        state.raw_pad_changed(&hub.devices, hub.one_pad, at, &mut events);
     }
     if mouse { state.update(&hub.devices, MOUSE, Some(Value::Mouse(capture.mouse)), at, &mut events); }
+    if state.raw_pad {
+        let before = state.slots[super::FALLBACK].sequence;
+        state.raw_mouse_pad = capture.pc.output(capture.mouse.buttons);
+        state.raw_pad_changed(&hub.devices, hub.one_pad, at, &mut events);
+        capture.pad_changes = capture.pad_changes.saturating_add(state.slots[super::FALLBACK].sequence.saturating_sub(before));
+    }
     state.pending.extend(events);
 }
 pub(super) fn refresh_focus(hub: &Hub) {
     if !hub.raw_native.load(Ordering::Acquire) { return; }
     let mut guard = lock(&CAPTURE);
     if let Some(capture) = guard.as_mut() {
-        if !allowed() && capture.clear() { publish(hub, capture, true, true); }
+        if !allowed() {
+            if capture.clear() { publish(hub, capture, true, true); }
+        } else {
+            let before = capture.pc.output(capture.mouse.buttons);
+            capture.pc.advance(now());
+            if capture.pc.output(capture.mouse.buttons) != before { publish(hub, capture, false, false); }
+        }
         capture.report();
     }
 }
@@ -193,6 +327,7 @@ fn packet(lparam: LPARAM) {
         return;
     }
     if data.header.dwType == raw::RIM_TYPEKEYBOARD && n >= header + size_of::<raw::RAWKEYBOARD>() as u32 {
+        capture.keyboard_packets = capture.keyboard_packets.saturating_add(1);
         let key = unsafe { data.data.keyboard };
         let physical = match key.VKey {
             0x10 => unsafe { MapVirtualKeyW(u32::from(key.MakeCode), MAPVK_VSC_TO_VK_EX) },
@@ -212,6 +347,7 @@ fn packet(lparam: LPARAM) {
             }
         }
     } else if data.header.dwType == raw::RIM_TYPEMOUSE && n >= header + size_of::<raw::RAWMOUSE>() as u32 {
+        capture.mouse_packets = capture.mouse_packets.saturating_add(1);
         let mouse = unsafe { data.data.mouse };
         let pair = unsafe { mouse.Anonymous.Anonymous };
         let flags = pair.usButtonFlags;
@@ -227,7 +363,10 @@ fn packet(lparam: LPARAM) {
                 if flags & mask != 0 {
                     let before = capture.mouse;
                     capture.button(button, down);
-                    if capture.mouse != before { publish(hub, capture, false, true); }
+                    if capture.mouse != before {
+                        capture.button_changes = capture.button_changes.saturating_add(1);
+                        publish(hub, capture, false, true);
+                    }
                 }
             }
         }
@@ -247,8 +386,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 fn activate(hub: &'static Hub, capture: Capture, raw_pad: bool) {
     let mut guard = lock(&CAPTURE);
     let _ = RAW_HUB.set(hub);
+    let pc_keys = capture.pc.options.keys;
     *guard = Some(capture);
     let mut state = hub.state();
+    state.raw_pc_keys = pc_keys;
+    state.raw_mouse_pad = PadState::default();
     state.slots[KEYBOARD].history_limit = NATIVE_HISTORY;
     state.slots[MOUSE].history_limit = NATIVE_HISTORY;
     state.raw_pad = raw_pad;
@@ -272,6 +414,8 @@ fn deactivate(hub: &'static Hub) {
     *guard = None;
     let mut state = hub.state();
     state.raw_pad = false;
+    state.raw_pc_keys = false;
+    state.raw_mouse_pad = PadState::default();
     for i in [KEYBOARD, MOUSE, super::FALLBACK] {
         state.slots[i].history_limit = HISTORY;
         while state.slots[i].history.len() > HISTORY { state.slots[i].history.pop_front(); }
@@ -316,8 +460,14 @@ pub(super) fn start(hub: &'static Hub) {
                 tracing::warn!("raw input device registration failed; legacy input retained");
                 wm::DestroyWindow(hwnd); return;
             }
-            activate(hub, Capture::new(bindings, diagnostics), raw_pad);
-            tracing::info!(raw_pad, "native raw keyboard/mouse input active (foreground only)");
+            let mut capture = Capture::new(bindings, diagnostics);
+            if raw_pad { capture.pc.options = PcOptions::from_env(); }
+            let pc = capture.pc.options;
+            activate(hub, capture, raw_pad);
+            tracing::info!(raw_pad, pc_keys = pc.keys, pc_camera = pc.camera, pc_buttons = pc.buttons,
+                pc_wheel = pc.wheel, sensitivity = pc.sensitivity, invert_y = pc.invert_y,
+                wheel_up = pc.wheel_up, wheel_down = pc.wheel_down,
+                "native raw keyboard/mouse input active (foreground only)");
             let mut msg = wm::MSG::default();
             while wm::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 wm::DispatchMessageW(&msg);
@@ -333,6 +483,40 @@ pub(super) fn start(hub: &'static Hub) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn camera_motion_is_bounded_and_neutralises() {
+        let mut pc = PcMouse { options: PcOptions { camera: true, sensitivity: 1.0, ..Default::default() }, ..Default::default() };
+        pc.motion(100, -20, 0, 1_000);
+        assert_eq!(pc.x, 1.0);
+        assert!(pc.y > 0.0);
+        pc.advance(25_000);
+        assert!(pc.x > 0.0 && pc.x < 1.0);
+        pc.advance(145_000);
+        assert_eq!((pc.x, pc.y), (0.0, 0.0));
+        pc.options.invert_y = true;
+        pc.motion(0, 10, 0, 146_000);
+        assert!(pc.y > 0.0);
+        pc.clear();
+        assert_eq!(pc.output(0), PadState::default());
+    }
+    #[test]
+    fn mouse_buttons_and_wheel_are_independent_and_release() {
+        let mut pc = PcMouse { options: PcOptions { buttons: true, wheel: true, wheel_up: super::super::RIGHT,
+            wheel_down: super::super::LEFT, ..Default::default() }, ..Default::default() };
+        assert_eq!(pc.output(3).left_trigger, 1.0);
+        assert_eq!(pc.output(3).right_trigger, 1.0);
+        assert_eq!(pc.output(0).right_trigger, 0.0);
+        pc.motion(0, 0, 1, 1_000);
+        pc.motion(0, 0, -1, 2_000);
+        assert_eq!(pc.output(0).buttons, super::super::RIGHT);
+        pc.advance(61_000);
+        assert_eq!(pc.output(0).buttons, 0);
+        pc.advance(101_000);
+        assert_eq!(pc.output(0).buttons, super::super::LEFT);
+        pc.clear();
+        assert_eq!(pc.output(0), PadState::default());
+        assert!(pc.wheel_queue.is_empty());
+    }
     #[test]
     fn binding_defaults_and_remap() {
         let b = Bindings::parse("[Bindings]\nInteract=0x47\n").unwrap();
