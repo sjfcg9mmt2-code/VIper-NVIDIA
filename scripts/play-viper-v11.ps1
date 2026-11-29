@@ -6,6 +6,8 @@ param(
     [switch]$WorldStreaming,
     [switch]$StorageMetrics,
     [switch]$MemoryMetrics,
+    [switch]$UploadMetrics,
+    [switch]$UploadBudget,
     [switch]$LegacyInput,
     [switch]$PcControls,
     [ValidateSet('Keys','Camera','Buttons','Wheel')][string[]]$DisablePc = @(),
@@ -125,6 +127,8 @@ $more = @{
 $more.VICTORY_V22_STORAGE_FIT = if ($WorldStreaming) { '1' } else { '0' }
 $more.VICTORY_V22_STORAGE_METRICS = if ($StorageMetrics) { '1' } else { '0' }
 $more.VICTORY_V22_MEMORY_METRICS = if ($MemoryMetrics) { '1' } else { '0' }
+$more.VICTORY_V22_UPLOAD_METRICS = if ($UploadMetrics) { '1' } else { '0' }
+$more.VICTORY_V22_UPLOAD_BUDGET = if ($UploadBudget) { '1' } else { '0' }
 if ($PcControls -and (-not $InputCandidate -or $LegacyInput)) { throw '-PcControls requires native -InputCandidate.' }
 if ($LegacyInput -and -not $InputCandidate) { throw '-LegacyInput requires -InputCandidate.' }
 if ($InputCandidate) {

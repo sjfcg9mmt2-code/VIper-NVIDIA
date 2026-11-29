@@ -87,6 +87,46 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+fn upload_metrics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V22_UPLOAD_METRICS").is_some_and(|v| v == "1"))
+}
+
+fn strict_budget() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V22_UPLOAD_BUDGET").is_some_and(|v| v == "1"))
+}
+
+// This bounds accounted source bytes, not physical GPU or process memory.
+fn within_budget(current: u64, bytes: u64, limit: u64) -> Option<u64> {
+    current.checked_add(bytes).filter(|&total| total <= limit)
+}
+
+static V22: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+fn observe(index: usize, value: u64) {
+    if upload_metrics() { V22[index].fetch_add(value, Relaxed); }
+}
+
+fn report_uploads() {
+    if !upload_metrics() { return; }
+    let n = V22[0].load(Relaxed);
+    if n == 1 || n.is_multiple_of(128) {
+        tracing::info!(
+            batches = n, successful = V22[1].load(Relaxed),
+            failed_before_submit = V22[2].load(Relaxed),
+            failed_after_submit = V22[3].load(Relaxed),
+            refresh_us = V22[4].load(Relaxed), record_us = V22[5].load(Relaxed),
+            fence_us = V22[6].load(Relaxed), listed_timeouts = V22[7].load(Relaxed),
+            drain_timeouts = V22[8].load(Relaxed), budget_rejections = V22[9].load(Relaxed),
+            failed_jobs_legacy_published = V22[10].load(Relaxed),
+            in_flight = IN_FLIGHT.load(Relaxed), source_bytes = BYTES.load(Relaxed),
+            strict_budget = strict_budget(), "V22 upload metrics (cumulative)"
+        );
+    }
+}
+
+
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
@@ -134,7 +174,16 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
-    BYTES.fetch_add(job.staging.read as u64, Relaxed);
+    let bytes = job.staging.read as u64;
+    if strict_budget() {
+        if BYTES.fetch_update(Relaxed, Relaxed, |current| within_budget(current, bytes, most)).is_err() {
+            job.copy.ahead.store(LISTED, Relaxed);
+            observe(9, 1);
+            return turned_down();
+        }
+    } else {
+        BYTES.fetch_add(bytes, Relaxed);
+    }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
@@ -165,6 +214,10 @@ pub(crate) fn drain() -> usize {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
+    if !way.is_empty() {
+        observe(8, 1);
+        if upload_metrics() { tracing::warn!(remaining = way.len(), "V22 upload drain timeout"); }
+    }
     waiting
 }
 
@@ -179,6 +232,10 @@ pub(crate) fn listed(copy: &HostTexture) {
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    if way.iter().any(|(serial, _)| *serial == copy.serial) {
+        observe(7, 1);
+        if upload_metrics() { tracing::warn!(serial = copy.serial, "V22 upload listed timeout"); }
     }
 }
 
@@ -253,17 +310,31 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            let mut submitted = false;
+            let result = self.copy(&jobs, value, &mut submitted);
+            observe(0, 1);
+            match result {
+                Ok(()) => observe(1, 1),
+                Err(e) => {
+                    observe(if submitted { 3 } else { 2 }, 1);
+                    observe(10, jobs.len() as u64);
+                    tracing::warn!(error = %e, submitted, jobs = jobs.len(), "uploads ahead did not run");
+                    // Legacy completion retained intentionally. Safe recovery
+                    // requires descriptor requeue and post-submit lifetimes.
+                }
             }
+            report_uploads();
             finish(jobs);
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+    fn copy(&self, jobs: &[Arc<Job>], value: u64, submitted: &mut bool) -> windows::core::Result<()> {
+        let refresh = upload_metrics().then(std::time::Instant::now);
         for job in jobs {
             job.staging.refresh();
         }
+        if let Some(start) = refresh { observe(4, start.elapsed().as_micros() as u64); }
+        let record = upload_metrics().then(std::time::Instant::now);
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
@@ -273,10 +344,17 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            let command = self.list.cast()?;
+            if let Some(start) = record { observe(5, start.elapsed().as_micros() as u64); }
+            self.queue.ExecuteCommandLists(&[Some(command)]);
+            *submitted = true;
+            let fence = upload_metrics().then(std::time::Instant::now);
+            let result = self.queue.Signal(&self.fence, value).and_then(|()| {
+                // (Without an event: this waits.)
+                self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
+            });
+            if let Some(start) = fence { observe(6, start.elapsed().as_micros() as u64); }
+            result?;
         }
         Ok(())
     }
@@ -363,6 +441,31 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v22_upload_budget_boundaries() {
+        assert_eq!(within_budget(80, 20, 100), Some(100));
+        assert_eq!(within_budget(80, 21, 100), None);
+        assert_eq!(within_budget(0, 101, 100), None);
+        assert_eq!(within_budget(u64::MAX, 1, u64::MAX), None);
+    }
+
+    #[test]
+    fn v22_upload_budget_concurrent_admission() {
+        let bytes = AtomicU64::new(0);
+        let accepted = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    if bytes.fetch_update(Relaxed, Relaxed, |n| within_budget(n, 10, 100)).is_ok() {
+                        accepted.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.load(Relaxed), 10);
+        assert_eq!(bytes.load(Relaxed), 100);
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
