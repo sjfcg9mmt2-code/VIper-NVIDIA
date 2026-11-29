@@ -9,6 +9,7 @@ param(
     [switch]$RestoreAndBuild,
     [string]$SetupLog,
     [switch]$OutstandingOnly,
+    [switch]$DirectStorageDiagnostic,
     [ValidateRange(60,7200)][int]$TimeoutSeconds=900
 )
 $ErrorActionPreference='Stop'
@@ -78,7 +79,8 @@ Step 'shader-pipeline' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-shader-benc
 $maSkip=if(!$hasCl){$noCl}elseif(!$D3D12MAPath){'No approved D3D12MA checkout supplied'}else{''}
 Step 'd3d12ma' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-d3d12ma-bench.cmd'))+" "+(Quote-PS $D3D12MAPath)) $maSkip
 }
-Step 'directstorage' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-dstorage-bench.ps1'))+" -Checkout "+(Quote-PS $DirectStoragePath)+$buildSwitch) $(if(!$DirectStoragePath){'No approved DirectStorage checkout supplied'}else{''})
+$dsDiagnosticArg=if($DirectStorageDiagnostic){' -Diagnostic'}else{''}
+Step 'directstorage' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-dstorage-bench.ps1'))+" -Checkout "+(Quote-PS $DirectStoragePath)+$buildSwitch+$dsDiagnosticArg) $(if(!$DirectStoragePath){'No approved DirectStorage checkout supplied'}else{''})
 Step 'nvcomp' ("& "+(Quote-PS $NvcompPython)+" "+(Quote-PS (Join-Path $root 'tools\v23-nvcomp-bench\bench.py'))) $(if(!$NvcompPython){'No approved nvCOMP Python environment supplied'}else{''})
 Step 'workgraphs' ("& "+(Quote-PS (Join-Path $PSScriptRoot 'v23-workgraphs-smoke.ps1'))+" -Checkout "+(Quote-PS $WorkGraphsPath)+$buildSwitch) $(if(!$WorkGraphsPath){'No approved Work Graphs checkout supplied'}else{''})
 if (!$OutstandingOnly) {
