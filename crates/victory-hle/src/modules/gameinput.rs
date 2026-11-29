@@ -395,6 +395,9 @@ struct Slot {
 
 struct State {
     slots: [Slot; DEVICES],
+    // Last physical-controller sample, used by the opt-in event-driven keyboard fallback.
+    host_pads: [Option<PadState>; PADS],
+    raw_pad: bool,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -446,6 +449,8 @@ impl Hub {
             raw_native: AtomicBool::new(false),
             state: Mutex::new(State {
                 slots: Default::default(),
+                host_pads: [None; PADS],
+                raw_pad: false,
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -546,11 +551,17 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        self.host_pads = pads;
+        let keyboard_pad = if raw_native && self.raw_pad {
+            self.native_keyboard_pad()
+        } else {
+            fallback(&keys)
+        };
         if !raw_native {
             self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         }
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(keyboard_pad, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             if !raw_native {
                 self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -561,12 +572,43 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(keyboard_pad));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         if !raw_native {
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         }
         events
+    }
+
+    fn native_keyboard_pad(&self) -> PadState {
+        match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            Some(Value::Keys(keys)) => fallback(keys),
+            _ => PadState::default(),
+        }
+    }
+
+    /// Publish the keyboard-driven pad at the same time as a native key change.
+    /// The cached real controllers retain their existing polling and merge semantics.
+    #[cfg(any(windows, test))]
+    fn raw_pad_changed(
+        &mut self,
+        devices: &[Device; DEVICES],
+        one_pad: bool,
+        at: u64,
+        events: &mut Vec<Event>,
+    ) {
+        if !self.raw_pad {
+            return;
+        }
+        let keyboard = self.native_keyboard_pad();
+        let value = if one_pad {
+            Some(Value::Pad(self.host_pads.into_iter().flatten().fold(keyboard, merged)))
+        } else if self.host_pads.iter().any(Option::is_some) {
+            None
+        } else {
+            Some(Value::Pad(keyboard))
+        };
+        self.update(devices, FALLBACK, value, at, events);
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -699,7 +741,7 @@ extern "system" fn current_reading(
 ) -> HRESULT {
     let hub = hub(this);
     #[cfg(windows)]
-    if kind & (KEYBOARD_KIND | MOUSE_KIND) != 0 {
+    if kind & (KEYBOARD_KIND | MOUSE_KIND | GAMEPAD_KIND) != 0 {
         raw_input::refresh_focus(hub);
     }
     let state = hub.state();
@@ -1721,6 +1763,69 @@ mod tests {
         let history = &state.slots[MOUSE].history;
         assert!(history.back().is_some_and(|r| r.value == Value::Mouse(expected)));
         assert!(history.iter().any(|r| r.value == Value::Mouse(MouseState { wheel_y: 120, ..expected })));
+    }
+
+    #[test]
+    fn raw_pad_short_presses_publish_without_poll_and_ignore_stale_legacy_keys() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            let publish = |keys: Vec<KeyState>| {
+                let mut state = hub.state();
+                let mut events = Vec::new();
+                let at = now();
+                state.update(&hub.devices, KEYBOARD, Some(Value::Keys(keys)), at, &mut events);
+                state.raw_pad_changed(&hub.devices, hub.one_pad, at, &mut events);
+                state.pending.extend(events);
+            };
+            hub.state().raw_pad = true;
+            hub.raw_native.store(true, Ordering::Release);
+            publish(vec![key(b'W'), key(0x0D), key(b'C')]);
+            let pressed = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(pad(pressed), PadState { buttons: A, left_y: 1.0, right_trigger: 1.0, ..Default::default() });
+            publish(Vec::new());
+            let released = walk(hub, 0x28, pressed).unwrap();
+            assert_eq!(pad(released), PadState::default());
+            host.lock().unwrap().keys = vec![key(b'Q')];
+            hub.poll();
+            let latest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(pad(latest), PadState::default());
+            release(pressed);
+            release(released);
+            release(latest);
+        }
+    }
+
+    #[test]
+    fn raw_pad_preserves_physical_controller_merge_and_disconnect_policy() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            {
+                let mut state = hub.state();
+                state.raw_pad = true;
+                let at = now();
+                let mut events = Vec::new();
+                state.update(&hub.devices, KEYBOARD, Some(Value::Keys(vec![key(b'D')])), at, &mut events);
+                state.raw_pad_changed(&hub.devices, hub.one_pad, at, &mut events);
+            }
+            hub.raw_native.store(true, Ordering::Release);
+            host.lock().unwrap().pads[0] = Some(PadState { buttons: B, left_trigger: 0.5, ..Default::default() });
+            hub.poll();
+            if one_pad {
+                let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+                assert_eq!(pad(r), PadState { buttons: B, left_trigger: 0.5, left_x: 1.0, ..Default::default() });
+                release(r);
+            } else {
+                assert_eq!(current(hub, GAMEPAD_KIND, FALLBACK), Err(DEVICE_DISCONNECTED));
+                let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+                assert_eq!(pad(r).buttons, B);
+                release(r);
+            }
+            host.lock().unwrap().pads[0] = None;
+            hub.poll();
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(pad(r).left_x, 1.0);
+            release(r);
+        }
     }
 
     #[test]

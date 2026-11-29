@@ -149,7 +149,10 @@ fn publish(hub: &Hub, capture: &Capture, keys: bool, mouse: bool) {
     let mut state = hub.state();
     let mut events = Vec::new();
     let at = now();
-    if keys { state.update(&hub.devices, KEYBOARD, Some(Value::Keys(capture.keys())), at, &mut events); }
+    if keys {
+        state.update(&hub.devices, KEYBOARD, Some(Value::Keys(capture.keys())), at, &mut events);
+        state.raw_pad_changed(&hub.devices, hub.one_pad, at, &mut events);
+    }
     if mouse { state.update(&hub.devices, MOUSE, Some(Value::Mouse(capture.mouse)), at, &mut events); }
     state.pending.extend(events);
 }
@@ -241,17 +244,22 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     // DefWindowProc handles raw input cleanup.
     unsafe { wm::DefWindowProcW(hwnd, msg, wp, lp) }
 }
-fn activate(hub: &'static Hub, capture: Capture) {
+fn activate(hub: &'static Hub, capture: Capture, raw_pad: bool) {
     let mut guard = lock(&CAPTURE);
     let _ = RAW_HUB.set(hub);
     *guard = Some(capture);
     let mut state = hub.state();
     state.slots[KEYBOARD].history_limit = NATIVE_HISTORY;
     state.slots[MOUSE].history_limit = NATIVE_HISTORY;
+    state.raw_pad = raw_pad;
+    if raw_pad {
+        state.slots[super::FALLBACK].history_limit = NATIVE_HISTORY;
+    }
     let mut events = Vec::new();
     let at = now();
     state.update(&hub.devices, KEYBOARD, Some(Value::Keys(Vec::new())), at, &mut events);
     state.update(&hub.devices, MOUSE, Some(Value::Mouse(MouseState::default())), at, &mut events);
+    state.raw_pad_changed(&hub.devices, hub.one_pad, at, &mut events);
     state.pending.extend(events);
     hub.raw_native.store(true, Ordering::Release);
 }
@@ -263,7 +271,8 @@ fn deactivate(hub: &'static Hub) {
     }
     *guard = None;
     let mut state = hub.state();
-    for i in [KEYBOARD, MOUSE] {
+    state.raw_pad = false;
+    for i in [KEYBOARD, MOUSE, super::FALLBACK] {
         state.slots[i].history_limit = HISTORY;
         while state.slots[i].history.len() > HISTORY { state.slots[i].history.pop_front(); }
     }
@@ -283,6 +292,7 @@ pub(super) fn start(hub: &'static Hub) {
         Err(e) => { tracing::warn!(%e, "raw input bindings rejected; legacy input retained"); return; }
     };
     let diagnostics = std::env::var_os("VICTORY_RAW_INPUT_DIAGNOSTICS").is_some_and(|v| v == "1");
+    let raw_pad = std::env::var_os("VICTORY_RAW_PAD").is_some_and(|v| v == "1");
     let result = std::thread::Builder::new().name("victory-raw-input".into()).spawn(move || {
         // SAFETY: own message-only window and message loop.
         unsafe {
@@ -306,8 +316,8 @@ pub(super) fn start(hub: &'static Hub) {
                 tracing::warn!("raw input device registration failed; legacy input retained");
                 wm::DestroyWindow(hwnd); return;
             }
-            activate(hub, Capture::new(bindings, diagnostics));
-            tracing::info!("native raw keyboard/mouse input active (foreground only)");
+            activate(hub, Capture::new(bindings, diagnostics), raw_pad);
+            tracing::info!(raw_pad, "native raw keyboard/mouse input active (foreground only)");
             let mut msg = wm::MSG::default();
             while wm::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 wm::DispatchMessageW(&msg);
