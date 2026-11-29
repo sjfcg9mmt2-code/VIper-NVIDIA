@@ -9688,6 +9688,7 @@ impl Host {
     /// state and deferred ownership are unchanged. Never used for shared
     /// buffers or scratch. A failed candidate always falls back to UPLOAD.
     fn v24_list_upload(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        use std::sync::atomic::AtomicU64;
         static ON: OnceLock<bool> = OnceLock::new();
         static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
         static SUCCESS: AtomicU64 = AtomicU64::new(0);
