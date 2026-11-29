@@ -1350,20 +1350,41 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+    let found = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if indexed_snapshots() {
+            take_snapshot(&mut pool, n)
+        } else {
+            let most = n.saturating_mul(4).max(1 << 20);
+            let fit = pool.iter().enumerate()
+                .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+                .min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i);
+            fit.map(|i| pool.swap_remove(i))
+        }
     };
+    // Heap allocation may fault or enter the OS allocator. Never do that
+    // while the other snapshot users are waiting for POOL.
+    let mut v = found.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
+}
+
+fn indexed_snapshots() -> bool {
+    crate::toggled!("VICTORY_V21_INDEXED_SNAPSHOTS")
+}
+
+/// Descending capacities. Take the smallest acceptable buffer, preserving
+/// the ordering for the next insertion/search.
+fn take_snapshot(pool: &mut Vec<Vec<u8>>, n: usize) -> Option<Vec<u8>> {
+    let end = pool.partition_point(|v| v.capacity() >= n);
+    let i = end.checked_sub(1)?;
+    (pool[i].capacity() <= n.saturating_mul(4).max(1 << 20))
+        .then(|| pool.remove(i))
+}
+
+fn insert_snapshot(pool: &mut Vec<Vec<u8>>, v: Vec<u8>) {
+    let i = pool.partition_point(|b| b.capacity() >= v.capacity());
+    pool.insert(i, v);
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
@@ -1386,8 +1407,12 @@ fn snapshots_kept() -> usize {
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    if indexed_snapshots() {
+        insert_snapshot(&mut pool, v);
+    } else {
+        pool.push(v);
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    }
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
@@ -1400,6 +1425,98 @@ fn give_back(v: Vec<u8>) {
     let gone = pool.split_off(kept);
     drop(pool);
     drop(gone);
+}
+
+#[derive(Default)]
+struct BackScratch {
+    title: Vec<u8>,
+    mask: Vec<u8>,
+    runs: Vec<(usize, usize)>,
+    was: Vec<u8>,
+}
+
+thread_local! {
+    static BACK_SCRATCH: std::cell::RefCell<BackScratch> =
+        std::cell::RefCell::new(BackScratch::default());
+}
+
+fn reuse_back_scratch() -> bool {
+    crate::toggled!("VICTORY_V21_BACK_SCRATCH")
+}
+
+/// Move the scratch out of TLS during use. No RefCell borrow is held while
+/// writing memory (which may invoke callbacks). Nested calls get their own
+/// scratch and never share a live buffer.
+struct BackScratchLease(BackScratch);
+
+impl BackScratchLease {
+    fn take() -> Self {
+        Self(if reuse_back_scratch() {
+            BACK_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()))
+        } else {
+            BackScratch::default()
+        })
+    }
+}
+
+impl Drop for BackScratchLease {
+    fn drop(&mut self) {
+        if reuse_back_scratch() {
+            let s = &self.0;
+            let bytes = s.title.capacity().saturating_add(s.mask.capacity())
+                .saturating_add(s.was.capacity())
+                .saturating_add(s.runs.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>()));
+            if bytes <= 2 << 20 {
+                let scratch = std::mem::take(&mut self.0);
+                let _ = BACK_SCRATCH.try_with(|s| *s.borrow_mut() = scratch);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod v21_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn v21_snapshot_index_matches_linear_best_fit() {
+        let mut indexed = Vec::new();
+        let mut reference = Vec::new();
+        let mut state = 17u32;
+        for _ in 0..4096 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = (state as usize % 8192) * 16;
+            if state & 3 != 0 && indexed.len() < 128 {
+                let a = Vec::with_capacity(n);
+                let b = Vec::with_capacity(n);
+                assert_eq!(a.capacity(), b.capacity());
+                insert_snapshot(&mut indexed, a);
+                reference.push(b);
+            } else {
+                let most = n.saturating_mul(4).max(1 << 20);
+                let i = reference.iter().enumerate()
+                    .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+                    .min_by_key(|(_, v)| v.capacity()).map(|(i, _)| i);
+                let expected = i.map(|i| reference.swap_remove(i).capacity());
+                assert_eq!(take_snapshot(&mut indexed, n).map(|v| v.capacity()), expected);
+            }
+            assert!(indexed.windows(2).all(|w| w[0].capacity() >= w[1].capacity()));
+            assert_eq!(indexed.len(), reference.len());
+        }
+    }
+
+    #[test]
+    fn v21_nested_scratch_is_exclusive() {
+        let mut outer = BackScratchLease::take();
+        outer.0.title.resize(128, 19);
+        {
+            let mut inner = BackScratchLease::take();
+            inner.0.title.clear();
+            inner.0.title.resize(128, 42);
+            assert_eq!(outer.0.title, vec![19; 128]);
+        }
+        assert_eq!(outer.0.title, vec![19; 128]);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -3550,22 +3667,22 @@ impl Shadow {
             // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
             // range, most of whose ranges differ nowhere, was most of the
             // work for small ranges.
-            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
-            let mut was = Vec::new();
+            let mut scratch = BackScratchLease::take();
+            let BackScratch { title, mask, runs, was } = &mut scratch.0;
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
+                let Some((first, n)) = back_piece(host, old, title, mask, runs, read) else {
                     continue;
                 };
                 // Title memory as read, beside it with the card's bytes put
                 // in: only the dwords that differ are written.
                 if !runs.is_empty() {
                     was.clear();
-                    was.extend(title.iter().zip(&mask).map(|(now, changed)| now ^ changed));
+                    was.extend(title.iter().zip(mask.iter()).map(|(now, changed)| now ^ changed));
                     written += put_changed(start + at + first, &was[..n], &title[..n]);
                 }
             }
