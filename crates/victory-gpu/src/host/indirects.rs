@@ -113,7 +113,8 @@ mod tests {
     /// before it, and its pipeline and user data are told.
     #[test]
     fn an_indirect_execution_is_found_by_its_place_in_the_history() {
-        let mut all = Indirects::default();
+        let shared = Shared::default();
+        let mut all = shared.lock().unwrap();
         all.note(1, "[compute a]", 2, 1, &[0x2549f40, 0x20, 0x11]);
         all.note(2, "[compute b]", 2, 1, &[7; 20]);
         all.note(1, "another name of the same is not taken", 10, 4, &[]);
