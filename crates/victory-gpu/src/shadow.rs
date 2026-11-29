@@ -800,6 +800,82 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
+fn indexed_pending() -> bool {
+    crate::toggled!("VICTORY_V21_INDEXED_PENDING")
+}
+
+// Both endpoints must be monotone. No assumption about the order of
+// pending writes (they belong to independently retiring submissions).
+fn searchable_intervals(intervals: &[(usize, usize)]) -> bool {
+    intervals.len() >= 8 && intervals.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1)
+}
+
+fn pending_overlap(pending: &[(usize, usize)], intervals: &[(usize, usize)], indexed: bool) -> bool {
+    if indexed {
+        pending.iter().any(|&(a, e)| {
+            let i = intervals.partition_point(|&(_, to)| to <= a);
+            intervals.get(i).is_some_and(|&(from, _)| from < e)
+        })
+    } else {
+        intervals.iter().any(|&(from, to)| pending.iter().any(|&(a, e)| a < to && e > from))
+    }
+}
+
+#[cfg(test)]
+mod v21_pending_tests {
+    use super::*;
+
+    #[test]
+    fn v21_indexed_pending_matches_pairwise() {
+        let mut seed = 71u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for n in [0, 1, 7, 8, 16, 64, 256] {
+            for _ in 0..256 {
+                let mut intervals = Vec::new();
+                let mut at = next() % 64;
+                for _ in 0..n {
+                    let end = at + next() % 16;
+                    intervals.push((at, end));
+                    at = end + next() % 16;
+                }
+                let pending: Vec<_> = (0..8).map(|_| {
+                    let a = next() % (at + 128);
+                    (a, a + next() % 16)
+                }).collect();
+                assert_eq!(
+                    pending_overlap(&pending, &intervals, searchable_intervals(&intervals)),
+                    pending_overlap(&pending, &intervals, false)
+                );
+                // All pending ranges fall after the indexed ranges.
+                assert!(!pending_overlap(&[(at + 1, at + 8)], &intervals, searchable_intervals(&intervals)));
+                // Reverse order forces the conservative fallback.
+                intervals.reverse();
+                assert_eq!(
+                    pending_overlap(&pending, &intervals, searchable_intervals(&intervals)),
+                    pending_overlap(&pending, &intervals, false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v21_pending_preserves_touching_boundaries_and_gaps() {
+        let intervals: Vec<_> = (0..16).map(|i| (i * 16, i * 16 + 8)).collect();
+        assert!(searchable_intervals(&intervals));
+        for a in 0..256 {
+            for e in a..=256 {
+                assert_eq!(pending_overlap(&[(a, e)], &intervals, true),
+                           pending_overlap(&[(a, e)], &intervals, false));
+            }
+        }
+        assert!(!pending_overlap(&[(8, 16)], &intervals, true));
+        assert!(pending_overlap(&[(7, 16)], &intervals, true));
+    }
+}
+
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
@@ -3914,8 +3990,12 @@ impl Shadow {
     // A single lock per copy, with the same half-open overlap predicate
     // as writes_pending_in. No in-flight ownership is weakened.
     pub(crate) fn writes_pending_any(&self, intervals: &[(usize, usize)]) -> bool {
+        // Exact stale ranges are normally already joined in address order.
+        // Validate that invariant outside the ownership lock; arbitrary
+        // callers and unsorted ranges still use the original predicate.
+        let indexed = indexed_pending() && searchable_intervals(intervals);
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        intervals.iter().any(|&(from,to)| pending.iter().any(|&(a,e)| a < to && e > from))
+        pending_overlap(&pending, intervals, indexed)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
