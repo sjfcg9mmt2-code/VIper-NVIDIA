@@ -43,9 +43,21 @@ param(
     [switch]$Preload,
     # Controlled runs ignore saved F1 overrides without deleting them.
     [switch]$IgnoreSavedSettings,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [switch]$ResumeMore
 )
 $repo = Split-Path $PSScriptRoot -Parent
+# F1 restart inherits this snapshot; ordinary launches never read it.
+if ($ResumeMore) {
+    if (-not $env:VICTORY_MENU_MORE_JSON) { throw 'Restart override snapshot missing; start the original launcher again.' }
+    $snapshot = ConvertFrom-Json -InputObject $env:VICTORY_MENU_MORE_JSON -ErrorAction Stop
+    foreach ($property in $snapshot.PSObject.Properties) {
+        if ($property.Name -notmatch '^VICTORY_[A-Z0-9_]+$' -or $property.Name -like 'VICTORY_MENU_*' -or $property.Value -isnot [string]) {
+            throw "Invalid restart override: $($property.Name)"
+        }
+        if (-not $More.ContainsKey($property.Name)) { $More[$property.Name] = $property.Value }
+    }
+}
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
 $preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
@@ -142,7 +154,7 @@ foreach ($k in $menu.Keys) {
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
-# (-More is not carried over a restart from the menu).
+# Explicit -More settings are carried over F1 restart, and take precedence over saved menu settings.
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } else { 'off' }
@@ -153,6 +165,17 @@ $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
 $settings.VICTORY_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($NoFrameGenReady) { ' -NoFrameGenReady' })"
 
+if ($More.Count -gt 0) {
+    $snapshot = @{}
+    foreach ($k in $More.Keys) {
+        if ($k -notmatch '^VICTORY_[A-Z0-9_]+$' -or $k -like 'VICTORY_MENU_*') { throw "Invalid explicit override: $k" }
+        $snapshot[$k] = [string]$More[$k]
+    }
+    $settings.VICTORY_MENU_MORE_JSON = ConvertTo-Json -InputObject $snapshot -Compress
+    $settings.VICTORY_MENU_ARGS += " -ResumeMore -Res $Res -Dlss $Dlss -Fps $fpsWanted -FgType $FgType -FrameGenX $timesWanted"
+    if ($SeriesS) { $settings.VICTORY_MENU_ARGS += ' -SeriesS' }
+    if ($FrameGen) { $settings.VICTORY_MENU_ARGS += ' -FrameGen' }
+}
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if (-not (Test-Path $victory)) {
     # Not built yet: built here, once.
@@ -174,8 +197,13 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
-$writer.WriteLine("# console=$console build=$Build preload=$preload switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+$writer.WriteLine("# console=$console build=$Build preload=$preload switches: " + (($settings.GetEnumerator() | Where-Object { $_.Name -ne 'VICTORY_MENU_MORE_JSON' } | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
+if ($settings.ContainsKey('VICTORY_RAW_INPUT')) {
+    $inputSummary = "Input requested: raw=$($settings.VICTORY_RAW_INPUT) raw_pad=$($settings.VICTORY_RAW_PAD) diagnostics=$($settings.VICTORY_RAW_INPUT_DIAGNOSTICS) capture=$($settings.VICTORY_MOUSE_CAPTURE) warp=$($settings.VICTORY_MOUSE_WARP)"
+    $writer.WriteLine("# $inputSummary")
+    Write-Host $inputSummary
+}
 Push-Location $repo   # victory.toml is read from here
 try {
     if ($preload) {

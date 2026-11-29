@@ -2,6 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('baseline','retire','geometry','repair','all','v113','v114','v115','v116','v117','v118','v119')][string]$Stage = 'geometry',
+    [switch]$InputCandidate,
+    [switch]$LegacyInput,
     [switch]$FineOwnership,
     [switch]$Lighting,
     [switch]$ShadowFilter,
@@ -110,6 +112,20 @@ $more = @{
     VICTORY_JOIN_PARTS = $(if ($Stage -eq 'v119' -and 'BatchBoost' -notin $DisableV119 -and 'Submission' -notin $DisableV118) { '24' } elseif ($Stage -in @('v118','v119') -and 'Submission' -notin $DisableV118) { '16' } else { '8' })
     VICTORY_JOIN_LISTS = $(if ($Stage -eq 'v119' -and 'BatchBoost' -notin $DisableV119 -and 'Submission' -notin $DisableV118) { '80' } elseif ($Stage -in @('v118','v119') -and 'Submission' -notin $DisableV118) { '64' } else { '48' })
     VICTORY_V11_REPAIR_UNREADABLE = $(if ($Stage -eq 'repair') { '1' } else { '0' })
+}
+if ($LegacyInput -and -not $InputCandidate) { throw '-LegacyInput requires -InputCandidate.' }
+if ($InputCandidate) {
+    # Carry the previously requested V21 switches explicitly through the inner launcher.
+    foreach ($k in @('PARTIAL_LANDING','VIEW_CACHE','BARRIER_BATCH','UPLOAD_OVERLAP','INDEXED_PENDING','INDEXED_SNAPSHOTS','BACK_SCRATCH','DIRECT_JOURNAL','TRANSFER_WORD_SCAN','TRANSFER_GAPS')) {
+        $more["VICTORY_V21_$k"] = '1'
+    }
+    $raw = if ($LegacyInput) { '0' } else { '1' }
+    $more.VICTORY_RAW_INPUT = $raw
+    $more.VICTORY_RAW_PAD = $raw
+    $more.VICTORY_RAW_INPUT_DIAGNOSTICS = $raw
+    $more.VICTORY_MOUSE_CAPTURE = '1'
+    $more.VICTORY_MOUSE_WARP = '0'
+    if ($env:VICTORY_RAW_BINDINGS) { $more.VICTORY_RAW_BINDINGS = $env:VICTORY_RAW_BINDINGS }
 }
 if ($more.VICTORY_V11_FINE_OWNERSHIP -eq '1' -and $more.VICTORY_V11_STRICT_GEOMETRY -ne '1') { throw 'Fine ownership requires strict geometry.' }
 Write-Host "V11 experiment: $Stage; fine ownership=$($more.VICTORY_V11_FINE_OWNERSHIP); lighting=$($more.VICTORY_V11_LIGHTING); shadow=$($more.VICTORY_V11_SHADOW_FILTER); DLSS Quality; no frame generation; CPU readback enabled"
