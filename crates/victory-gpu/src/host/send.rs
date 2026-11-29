@@ -189,6 +189,43 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+static V21_OVERLAP_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn v21_overlap_rounds() -> u64 {
+    V21_OVERLAP_ROUNDS.swap(0, Ordering::Relaxed)
+}
+
+fn upload_chunks(moves: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)> {
+    const CHUNK: usize = 256 << 10;
+    let mut out = Vec::new();
+    for &(src, dst, len) in moves {
+        let mut at = 0;
+        while at < len {
+            let n = (len - at).min(CHUNK);
+            out.push((src + at, dst + at, n));
+            at += n;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn v21_upload_chunks_preserve_every_byte_and_boundary() {
+    let input = [(11, 100, 0), (7, 1000, 17), (100, 1 << 20, (1 << 20) + 7)];
+    let chunks = upload_chunks(&input);
+    assert_eq!(chunks.iter().map(|c| c.2).sum::<usize>(), input.iter().map(|c| c.2).sum());
+    for &(src, dst, len) in &input {
+        let mut at = 0;
+        for &(a, b, n) in chunks.iter().filter(|c| c.1 >= dst && c.1 < dst + len) {
+            assert_eq!((a, b), (src + at, dst + at));
+            assert!(n > 0 && n <= 256 << 10);
+            at += n;
+        }
+        assert_eq!(at, len);
+    }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -244,11 +281,31 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    crate::land::each_under(work.len(), &one);
+    let combined = crate::toggled!("VICTORY_V21_UPLOAD_OVERLAP") && !work.is_empty() && !moves.is_empty();
+    if combined {
+        // Pair records and bulk byte ranges occupy disjoint, aligned
+        // destinations in this submission's private upload allocation.
+        // One worker round overlaps their preparation. Split large moves
+        // for load balance; retain a synchronous join before publication.
+        let chunks = upload_chunks(&moves);
+        crate::land::each_under(work.len() + chunks.len(), &|i| {
+            if i < work.len() {
+                one(i);
+            } else {
+                let (src, dst, len) = chunks[i - work.len()];
+                // SAFETY: as for copy_all below; all destinations disjoint,
+                // all source mappings held stable until the join returns.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        });
+        V21_OVERLAP_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        crate::land::each_under(work.len(), &one);
+    }
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if !combined { crate::shadow::copy_all(moves); }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

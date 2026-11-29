@@ -3260,6 +3260,8 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 // V11 ownership census: count candidates already owned by a flight,
 // and those requiring a settle before a title refresh can proceed.
 // Count only overlapping ranges with a real stale/unknown dependency.
+static V21_BARRIER_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static OWNERSHIP_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 static FINE_OWNERSHIP_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -7549,6 +7551,13 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                // D3D12 processes barriers in array order. Preserve alias
+                // barriers before transitions and issue the combined batch
+                // before any copy, never across an intervening command.
+                if crate::toggled!("VICTORY_V21_BARRIER_BATCH") && !aliasing.is_empty() && !to_copy.is_empty() {
+                    aliasing.append(&mut to_copy);
+                    V21_BARRIER_BATCHES.fetch_add(1, Ordering::Relaxed);
+                }
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -8461,6 +8470,13 @@ impl Split {
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
 fn submit_split_line(frames: f64) {
+    let saved = crate::shadow::v21_landing_saved();
+    let barriers = V21_BARRIER_BATCHES.swap(0, Ordering::Relaxed);
+    let overlap = send::v21_overlap_rounds();
+    let hits = crate::descriptor::v21_view_hits();
+    if saved != 0 || barriers != 0 || overlap != 0 || hits != 0 {
+        tracing::info!(saved, barriers, overlap, hits, "V21 transfer and preparation counters since last report");
+    }
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;

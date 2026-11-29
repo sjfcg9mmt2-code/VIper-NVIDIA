@@ -2393,6 +2393,45 @@ fn land_echo() -> bool {
     crate::toggled!("VICTORY_LAND_ECHO")
 }
 
+// Experimental: the reference is known for this page, so only send
+// changed words. Keep unknown pages and the old full-page path intact.
+fn partial_landing_upload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V21_PARTIAL_LANDING").is_some_and(|v| v == "1"))
+}
+
+static V21_LANDING_SAVED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn v21_landing_saved() -> u64 {
+    V21_LANDING_SAVED.swap(0, Ordering::Relaxed)
+}
+
+fn landing_upload_runs(at: usize, held: &[u8], title: &[u8]) -> Vec<(usize, usize)> {
+    let runs = transfer_runs(at, held, title);
+    let bytes: usize = runs.iter().map(|r| r.1).sum();
+    V21_LANDING_SAVED.fetch_add(held.len().saturating_sub(bytes) as u64, Ordering::Relaxed);
+    runs
+}
+
+#[cfg(test)]
+#[test]
+fn v21_partial_landing_reconstructs_page_without_sending_clean_words() {
+    for align in 0..4 {
+        let at = 0x1000 + align;
+        for n in [1, 3, 17, 4096, 4095] {
+            let held = vec![7u8; n];
+            let mut title = held.clone();
+            for i in (0..n).step_by(127) { title[i] ^= 0x55; }
+            let runs = landing_upload_runs(at, &held, &title);
+            let mut result = held.clone();
+            for (a, n) in &runs { result[*a..*a + *n].copy_from_slice(&title[*a..*a + *n]); }
+            assert_eq!(result, title);
+            if n >= 127 { assert!(runs.iter().map(|r| r.1).sum::<usize>() < n); }
+            assert_eq!(runs, dword_runs(at, &held, &title, 0));
+        }
+    }
+}
+
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3268,7 +3307,12 @@ mod landing_tests {
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
-        assert_eq!(super::joined(dirty), [part(0, 1), part(2, 3), part(4, 6)]);
+        let expected = if super::partial_landing_upload() {
+            vec![part(0, 1), (2 * KERNEL_PAGE + 8, 2 * KERNEL_PAGE + 12), part(4, 6)]
+        } else {
+            vec![part(0, 1), part(2, 3), part(4, 6)]
+        };
+        assert_eq!(super::joined(dirty), expected);
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
@@ -4701,9 +4745,16 @@ impl Shadow {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        if partial_landing_upload() {
+                            let changed = landing_upload_runs(at, held, title);
+                            held.copy_from_slice(title);
+                            self.changed(at - start, next - start);
+                            self.card_changed_runs(changed.into_iter().map(|(a, n)| (at - start + a, at - start + a + n)));
+                        } else {
+                            held.copy_from_slice(title);
+                            self.changed(at - start, next - start);
+                            self.card_changed(at - start, next - start);
+                        }
                     }
                     at = next;
                 }

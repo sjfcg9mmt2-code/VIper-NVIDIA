@@ -1391,7 +1391,7 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
 }
 
 fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
-    match VIEWS.try_write() {
+    let guard = match VIEWS.try_write() {
         Ok(views) => views,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1400,7 +1400,11 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
             waited(1, started);
             views
         }
-    }
+    };
+    // Invalidate positive cache entries before any writer may mutate the
+    // table. The read-side cache fill samples the epoch under VIEWS.
+    V21_VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    guard
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1592,9 +1596,85 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+static V21_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static V21_VIEW_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn v21_view_hits() -> u64 {
+    V21_VIEW_HITS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn view_cache_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V21_VIEW_CACHE").is_some_and(|v| v == "1"))
+}
+
+const VIEW_CACHE_SIZE: usize = 256;
+type ViewCacheEntry = (u64, u64, View);
+thread_local! {
+    static VIEW_CACHE: std::cell::RefCell<Vec<Option<ViewCacheEntry>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn view_cache_slot(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+}
+
+fn cached_view(entry: &Option<ViewCacheEntry>, key: u64, epoch: u64) -> Option<View> {
+    entry.as_ref().filter(|(k, e, _)| *k == key && *e == epoch).map(|(_, _, v)| v.clone())
+}
+
+fn table_view_cached(i: u32, generation: u32) -> Option<View> {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let key = u64::from(generation) << 32 | u64::from(i);
+    let slot = view_cache_slot(key);
+    // Inline placed shapes only append and never change identity. Table
+    // entries can be reused, so their cache entries require the epoch.
+    let placed = generation >> KIND_SHIFT == PLACED;
+    let epoch = if placed { 0 } else { V21_VIEW_EPOCH.load(SeqCst) };
+    let hit = VIEW_CACHE.with(|cache| cache.borrow().get(slot).and_then(|e| cached_view(e, key, epoch)));
+    if let Some(view) = hit {
+        if placed || V21_VIEW_EPOCH.load(SeqCst) == epoch {
+            V21_VIEW_HITS.fetch_add(1, Relaxed);
+            return Some(view);
+        }
+    }
+    let views = views_read();
+    let epoch = if placed { 0 } else { V21_VIEW_EPOCH.load(SeqCst) };
+    let view = if placed {
+        views.placed_of(i, generation)?
+    } else {
+        let (view, current) = views.list.get(i as usize)?;
+        if *current != generation { return None; }
+        view.clone()
+    };
+    VIEW_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.is_empty() { cache.resize_with(VIEW_CACHE_SIZE, || None); }
+        cache[slot] = Some((key, epoch, view.clone()));
+    });
+    Some(view)
+}
+
+#[cfg(test)]
+#[test]
+fn v21_view_cache_requires_exact_generation_and_epoch() {
+    let key = (7u64 << 32) | 3;
+    let view = View::Constant(0x1000, 256);
+    let entry = Some((key, 19, view.clone()));
+    assert_eq!(cached_view(&entry, key, 19), Some(view));
+    assert_eq!(cached_view(&entry, key + (1 << 32), 19), None);
+    assert_eq!(cached_view(&entry, key, 20), None);
+    assert_eq!(cached_view(&entry, key + 1, 19), None);
+    assert_eq!(cached_view(&None, key, 19), None);
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    if view_cache_enabled() && matches!(generation >> KIND_SHIFT, 0 | PLACED) {
+        return table_view_cached(i, generation);
+    }
     match generation >> KIND_SHIFT {
         0 => {
             let views = views_read();
