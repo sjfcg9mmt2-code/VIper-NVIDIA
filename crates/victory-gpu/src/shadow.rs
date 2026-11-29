@@ -2609,6 +2609,39 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
     runs
 }
 
+// Transfer planning keeps the original exact byte coverage. Use the
+// existing SIMD word scanner on aligned ranges and retain the scalar
+// fallback for unaligned heads, tails and CPUs without AVX2.
+fn transfer_word_scan() -> bool {
+    crate::toggled!("VICTORY_V21_TRANSFER_WORD_SCAN")
+}
+
+fn transfer_runs(at: usize, title: &[u8], merged: &[u8]) -> Vec<(usize, usize)> {
+    if transfer_word_scan() {
+        word_runs(at, title, merged)
+    } else {
+        dword_runs(at, title, merged, 0)
+    }
+}
+
+// Existing sorted, disjoint exact word runs can be joined over the same
+// gap without comparing the memory a second time. Do not increase the
+// permitted gap beyond the legacy policy.
+fn join_transfer_gaps(runs: &mut Vec<(usize, usize)>, gap: usize) {
+    let mut kept = 0;
+    for i in 0..runs.len() {
+        let (from, len) = runs[i];
+        if kept > 0 && from <= runs[kept - 1].0 + runs[kept - 1].1 + gap {
+            let prev = &mut runs[kept - 1];
+            prev.1 = prev.1.max(from + len - prev.0);
+        } else {
+            runs[kept] = (from, len);
+            kept += 1;
+        }
+    }
+    runs.truncate(kept);
+}
+
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
@@ -2713,9 +2746,13 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         }
         return merged.len();
     }
-    let mut runs = dword_runs(at, title, merged, 0);
+    let mut runs = transfer_runs(at, title, merged);
     if runs.len() > 64 {
-        runs = dword_runs(at, title, merged, 32);
+        if crate::toggled!("VICTORY_V21_TRANSFER_GAPS") {
+            join_transfer_gaps(&mut runs, 32);
+        } else {
+            runs = dword_runs(at, title, merged, 32);
+        }
         PUT[3].fetch_add(1, Ordering::Relaxed);
     }
     let mut written = 0;
@@ -2921,6 +2958,46 @@ mod merge_tests {
         };
         let runs = || drop(std::hint::black_box(changed_runs(std::hint::black_box(&a), std::hint::black_box(&b))));
         println!("64 KiB that are the same: {:.1} us by eights, {:.1} us now", best(&eights), best(&runs));
+    }
+
+    #[test]
+    fn v21_transfer_plans_match_scalar_coverage() {
+        let mut seed = 127u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for align in 0..4 {
+            for n in [0, 1, 3, 4, 31, 32, 255, 256, 257, 4096, 65536] {
+                let was = vec![17u8; n];
+                for pattern in 0..8 {
+                    let mut now = was.clone();
+                    for (i, b) in now.iter_mut().enumerate() {
+                        let change = match pattern {
+                            0 => false,
+                            1 => true,
+                            2 => i % 4 == 0,
+                            3 => i % 40 == 0,
+                            4 => i % 36 == 0,
+                            5 => i == 0 || i + 1 == n,
+                            6 => next() % 64 == 0,
+                            _ => next() % 2 == 0,
+                        };
+                        if change { *b ^= 0x55; }
+                    }
+                    let at = 0x1000 + align;
+                    let exact = dword_runs(at, &was, &now, 0);
+                    let candidate = word_runs(at, &was, &now);
+                    assert_eq!(candidate, exact, "{align} {n} {pattern}");
+                    for gap in [0, 1, 4, 32, 64] {
+                        let mut joined = candidate.clone();
+                        join_transfer_gaps(&mut joined, gap);
+                        assert_eq!(joined, dword_runs(at, &was, &now, gap),
+                                   "{align} {n} {pattern} {gap}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -4664,7 +4741,7 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { transfer_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
