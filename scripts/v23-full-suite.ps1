@@ -103,7 +103,7 @@ try {
     $old=$ErrorActionPreference
     try {
         $ErrorActionPreference='Continue'
-        & $candidate -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple --extra-index-url https://pypi.nvidia.com 'nvidia-nvcomp-cu13==6.0.0.12' > $pipLog 2>&1
+        & $candidate -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple --extra-index-url https://pypi.nvidia.com 'nvidia-nvcomp-cu13==6.0.0.12' 'numpy==2.2.6' > $pipLog 2>&1
         $pipRc=$LASTEXITCODE
     } finally { $ErrorActionPreference=$old }
     Get-Content -LiteralPath $pipLog | Add-Content -LiteralPath $log

@@ -15,8 +15,9 @@ New-Item -ItemType Directory -Path $run | Out-Null
 Write-Host "Report directory: $run"
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $run 'UPSTREAM-LICENSE.txt')
 if ($RestoreAndBuild) {
-    $nuget=(Get-Command nuget.exe -CommandType Application).Source
-    $msbuild=(Get-Command msbuild.exe -CommandType Application).Source
+    $nuget=(Get-Command nuget.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $msbuild=(Get-Command msbuild.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    Write-Host "MSBuild selected: $msbuild"
     & $nuget restore (Join-Path $sample 'packages.config') -PackagesDirectory (Join-Path $sample '..\packages') -Source 'https://api.nuget.org/v3/index.json' -NonInteractive
     if ($LASTEXITCODE -ne 0) { throw 'Restore failed.' }
     & $msbuild $project '/t:Rebuild' '/p:Platform=x64' '/p:Configuration=Release' '/m'

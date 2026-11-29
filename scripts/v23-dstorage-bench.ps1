@@ -23,9 +23,10 @@ Copy-Item -LiteralPath $license -Destination (Join-Path $run 'UPSTREAM-LICENSE.t
 Write-Host "Report directory: $run"
 $exe = Join-Path $sample 'x64\Release\GpuDecompressionBenchmark.exe'
 if ($RestoreAndBuild) {
-    $nuget = (Get-Command nuget.exe -CommandType Application -ErrorAction Stop).Source
-    $msbuild = (Get-Command msbuild.exe -CommandType Application -ErrorAction Stop).Source
+    $nuget = (Get-Command nuget.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $msbuild = (Get-Command msbuild.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $packages = Join-Path $root 'Samples\packages'
+    Write-Host "MSBuild selected: $msbuild"
     & $nuget restore $sln -PackagesDirectory $packages -Source 'https://api.nuget.org/v3/index.json' -NonInteractive
     if ($LASTEXITCODE -ne 0) { throw 'NuGet restore failed.' }
     & $msbuild $sln '/t:Rebuild' '/p:Configuration=Release' '/p:Platform=x64' '/m'
