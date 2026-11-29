@@ -108,6 +108,21 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    static V22_METRICS: OnceLock<bool> = OnceLock::new();
+    if *V22_METRICS.get_or_init(|| std::env::var_os("VICTORY_V22_MEMORY_METRICS").is_some_and(|v| v == "1")) {
+        let groups = crate::host::host().and_then(|host| host.video_memory_groups());
+        tracing::info!(
+            frame = crate::frame::current(), physical_free_mib = physical >> 20,
+            commit_free_mib = commit >> 20,
+            local_budget_mib = ?groups.map(|g| g[0][0] >> 20),
+            local_used_mib = ?groups.map(|g| g[0][1] >> 20),
+            shared_budget_mib = ?groups.map(|g| g[1][0] >> 20),
+            shared_used_mib = ?groups.map(|g| g[1][1] >> 20),
+            texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+            buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
+            "V22 memory metrics"
+        );
+    }
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {

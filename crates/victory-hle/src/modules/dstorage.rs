@@ -241,6 +241,7 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
+        scheduler.work.notify_all();
     }
     S_OK
 }
@@ -541,6 +542,41 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+fn staging_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V22_STORAGE_FIT").is_some_and(|v| v == "1"))
+}
+
+fn storage_metrics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V22_STORAGE_METRICS").is_some_and(|v| v == "1"))
+}
+
+const MAX_BYPASSES: u8 = 8;
+
+#[derive(Default)]
+struct FitStats {
+    bypasses: u64,
+    blocks: u64,
+    resolved: u64,
+    blocked_us: u64,
+    reserved_waits: u64,
+    oversized: u64,
+    dispatches: u64,
+    queued_us: u64,
+    max_queued_us: u64,
+}
+
+static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+
+fn timed_decode<T>(f: impl FnOnce() -> T) -> T {
+    if !storage_metrics() { return f(); }
+    let start = std::time::Instant::now();
+    let result = f();
+    DECODE_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    result
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -561,6 +597,10 @@ struct Lanes {
     /// running them.
     done: (u64, u64, std::time::Duration),
     refused: u64,
+    fit: bool,
+    // Pinned lane head (id, sequence, start time, bypass count).
+    blocked: Option<(u64, u64, std::time::Instant, u8)>,
+    fit_stats: FitStats,
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
@@ -620,6 +660,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     lane_now: [0; 3],
                     done: Default::default(),
                     refused: 0,
+                    fit: staging_fit(),
+                    blocked: None,
+                    fit_stats: Default::default(),
                     bcpack: Default::default(),
                     since: None,
                 }),
@@ -638,7 +681,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, fit = staging_fit(), metrics = storage_metrics(), "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -829,45 +872,110 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            if storage_metrics() {
+                let st = std::mem::take(&mut self.fit_stats);
+                tracing::info!(
+                    fit = self.fit, requests = *requests, waiting,
+                    staged_mib = self.staged >> 20, limit_mib = self.staging >> 20,
+                    read_worker_ms = reading * 1000.0,
+                    decode_worker_ms = DECODE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6,
+                    dispatches = st.dispatches, queue_us_total = st.queued_us,
+                    queue_us_max = st.max_queued_us, blocks = st.blocks,
+                    resolved = st.resolved, resolved_block_us_total = st.blocked_us,
+                    active_block_us = self.blocked.map_or(0, |b| b.2.elapsed().as_micros() as u64),
+                    bypasses = st.bypasses, reserved_waits = st.reserved_waits,
+                    oversized = st.oversized, "V22 storage metrics"
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Retire a blocked-head measurement (started or cancelled).
+    fn clear_block(&mut self) {
+        if let Some((_, _, since, _)) = self.blocked.take() {
+            self.fit_stats.resolved += 1;
+            self.fit_stats.blocked_us += since.elapsed().as_micros() as u64;
+        }
+    }
+
+    fn fits(&self, bytes: u64) -> bool {
+        // Preserve the existing compatibility exception for a single
+        // oversized compressed request when no staging is held.
+        self.staged == 0 || self.staged.saturating_add(bytes) <= self.staging
+    }
+
+    /// Weighted priority and lane ordering; optionally select a fitting
+    /// head from a different lane. Never reorder requests within a lane.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let preferred = self.lanes.iter().filter_map(|(&id, l)| {
+            let (seq, _) = l.reads.front()?;
+            Some((self.clock[l.class], l.class, l.clock, *seq, id))
+        }).min();
+        let Some((preferred_clock, _, _, preferred_seq, preferred_id)) = preferred else {
+            self.clear_block();
+            return None;
+        };
+        let pinned = self.blocked.and_then(|(id, seq, _, _)| {
+            self.lanes.get(&id)?.reads.front().filter(|r| r.0 == seq).map(|_| (id, seq))
+        });
+        let (mut id, seq) = if self.fit {
+            pinned.unwrap_or((preferred_id, preferred_seq))
+        } else {
+            (preferred_id, preferred_seq)
+        };
+        if self.blocked.is_some_and(|b| (b.0, b.1) != (id, seq)) {
+            self.clear_block();
+        }
+        let staging = staging_bytes(&self.lanes.get(&id)?.reads.front()?.1.request);
+        if !self.fits(staging) {
             self.starved = true;
             self.refused += 1;
-            return None;
+            if self.blocked.is_none() {
+                self.blocked = Some((id, seq, std::time::Instant::now(), 0));
+                self.fit_stats.blocks += 1;
+            }
+            if !self.fit { return None; }
+            if self.blocked.as_ref()?.3 >= MAX_BYPASSES {
+                self.fit_stats.reserved_waits += 1;
+                return None;
+            }
+            let alternate = self.lanes.iter().filter_map(|(&other, lane)| {
+                if other == id { return None; }
+                let (seq, read) = lane.reads.front()?;
+                self.fits(staging_bytes(&read.request)).then_some((
+                    self.clock[lane.class], lane.class, lane.clock, *seq, other
+                ))
+            }).min();
+            let Some((_, _, _, _, other)) = alternate else { return None; };
+            id = other;
+            self.blocked.as_mut()?.3 += 1;
+            self.fit_stats.bypasses += 1;
+        } else {
+            self.clear_block();
         }
+        let lane = self.lanes.get_mut(&id)?;
+        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let class = lane.class;
+        let staging = staging_bytes(&request);
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
+        if staging > self.staging { self.fit_stats.oversized += 1; }
+        if let Some(submitted) = note.submitted {
+            let us = submitted.elapsed().as_micros() as u64;
+            self.fit_stats.dispatches += 1;
+            self.fit_stats.queued_us += us;
+            self.fit_stats.max_queued_us = self.fit_stats.max_queued_us.max(us);
+        }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        self.now = if self.fit { self.now.max(preferred_clock) } else { self.clock[class] };
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
-        Some(Job {
-            lane: id,
-            seq,
-            request,
-            note,
-            staging,
-        })
+        Some(Job { lane: id, seq, request, note, staging })
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -997,6 +1105,7 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
+    scheduler.work.notify_all(); // a reserved head may have been cancelled
     scheduler.finished.notify_all();
 }
 
@@ -1074,7 +1183,7 @@ struct Note {
 impl Note {
     fn enqueued(request: &Request) -> Note {
         match trace() {
-            0 if stream_log::on() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
+            0 if stream_log::on() || storage_metrics() => Note { enqueued: Some(std::time::Instant::now()), ..Note::default() },
             0 => Note::default(),
             _ => Note {
                 enqueued: Some(std::time::Instant::now()),
@@ -1086,7 +1195,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() {
+        if trace() > 0 || stream_log::on() || storage_metrics() {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -1411,17 +1520,17 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = timed_decode(|| inflate(&source, &mut packed)).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => timed_decode(|| bcpack::decode(bc, &source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => timed_decode(|| inflate(&source, out)).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -2217,6 +2326,9 @@ mod tests {
             lane_now: [0; 3],
             done: Default::default(),
             refused: 0,
+            fit: false,
+            blocked: None,
+            fit_stats: Default::default(),
             bcpack: Default::default(),
             since: None,
         }
@@ -2274,6 +2386,109 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn v22_fit_bounded_bypass_and_reservation() {
+        let mut l = lanes(100);
+        l.fit = true;
+        for id in 0..3 { l.lanes.insert(id, Lane::new(0, 64)); }
+        read(&mut l, 0, ZLIB, 80);
+        read(&mut l, 1, ZLIB, 60);
+        read(&mut l, 1, 0, 1);
+        for _ in 0..10 { read(&mut l, 2, ZLIB, 10); }
+        for id in 0..3 { l.submit(id, false); }
+        let holding = l.start().unwrap();
+        assert_eq!(holding.lane, 0);
+        for _ in 0..MAX_BYPASSES {
+            let small = l.start().unwrap();
+            assert_eq!(small.lane, 2);
+            assert!(l.staged <= l.staging);
+            l.finish(&small, Ok(()));
+        }
+        assert!(l.start().is_none());
+        assert_eq!(l.fit_stats.bypasses, u64::from(MAX_BYPASSES));
+        l.finish(&holding, Ok(()));
+        let reserved = l.start().unwrap();
+        assert_eq!((reserved.lane, reserved.staging), (1, 60));
+        assert!(l.blocked.is_none());
+        l.finish(&reserved, Ok(()));
+        assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn v22_fit_oversized_and_priority() {
+        let mut l = lanes(100);
+        l.fit = true;
+        for id in 0..3 { l.lanes.insert(id, Lane::new(id as i8 - 1, 64)); }
+        read(&mut l, 0, ZLIB, 150);
+        read(&mut l, 1, ZLIB, 30);
+        read(&mut l, 2, ZLIB, 5);
+        for id in 0..3 { l.submit(id, false); }
+        let oversized = l.start().unwrap();
+        assert_eq!((oversized.lane, oversized.staging), (0, 150));
+        assert!(l.start().is_none());
+        l.finish(&oversized, Ok(()));
+        let normal = l.start().unwrap();
+        assert_eq!(normal.lane, 1);
+        l.finish(&normal, Ok(()));
+        assert_eq!(l.start().unwrap().lane, 2);
+    }
+
+    #[test]
+    fn v22_fit_closed_reservation() {
+        let mut l = lanes(100);
+        l.fit = true;
+        for id in 0..3 { l.lanes.insert(id, Lane::new(0, 64)); }
+        read(&mut l, 0, ZLIB, 80);
+        read(&mut l, 1, ZLIB, 60);
+        read(&mut l, 2, ZLIB, 10);
+        for id in 0..3 { l.submit(id, false); }
+        let holding = l.start().unwrap();
+        let small = l.start().unwrap();
+        assert_eq!(small.lane, 2);
+        l.finish(&small, Ok(()));
+        l.lanes.remove(&1);
+        assert!(l.start().is_none());
+        assert!(l.blocked.is_none());
+        l.finish(&holding, Ok(()));
+    }
+
+    #[test]
+    fn v22_fit_status_and_failure_ordering() {
+        let mut l = lanes(100);
+        l.fit = true;
+        for id in 0..3 { l.lanes.insert(id, Lane::new(0, 64)); }
+        read(&mut l, 0, ZLIB, 80);
+        read(&mut l, 1, ZLIB, 60);
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        let status = |index| {
+            add_ref_instance(array);
+            Command::Status(Status { array, index, enqueued: 0 })
+        };
+        l.lanes.get_mut(&1).unwrap().unsubmitted.push(status(0));
+        read(&mut l, 1, 0, 1);
+        l.lanes.get_mut(&1).unwrap().unsubmitted.push(status(1));
+        read(&mut l, 2, ZLIB, 10);
+        for entry in unsafe { &(*array).state.entries }.iter() {
+            entry.store(E_PENDING, Ordering::Release);
+        }
+        for id in 0..3 { l.submit(id, false); }
+        let holding = l.start().unwrap();
+        let small = l.start().unwrap();
+        assert_eq!(small.lane, 2);
+        l.finish(&small, Ok(()));
+        assert_eq!(result(array.cast(), 0), E_PENDING);
+        l.finish(&holding, Ok(()));
+        let first = l.start().unwrap();
+        let later = l.start().unwrap();
+        assert_eq!(first.lane, 1);
+        assert_eq!(later.lane, 1);
+        l.finish(&later, Ok(()));
+        assert_eq!(result(array.cast(), 1), E_PENDING);
+        l.finish(&first, Err(INVALID_DATA));
+        assert_eq!(result(array.cast(), 0), INVALID_DATA);
+        assert_eq!(result(array.cast(), 1), S_OK);
     }
 
     #[test]
