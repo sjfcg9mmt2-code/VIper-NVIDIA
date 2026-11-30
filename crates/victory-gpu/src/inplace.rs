@@ -284,6 +284,8 @@ struct Views {
     /// A handle is not a lifetime identity: Windows may recycle its value.
     generations: BTreeMap<usize, u64>,
     next_generation: u64,
+    // Incremented under VIEWS for every effective mapping change.
+    mapping_epoch: u64,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
@@ -304,6 +306,7 @@ impl Views {
             pages: BTreeMap::new(),
             generations: BTreeMap::new(),
             next_generation: 0,
+            mapping_epoch: 0,
             pages_twice: 0,
             sections: Vec::new(),
             whole: Vec::new(),
@@ -325,6 +328,7 @@ impl Views {
 
     fn forget_view(&mut self, base: usize) {
         let Some((bytes, section, offset)) = self.views.remove(&base) else { return; };
+        self.mapping_epoch = self.mapping_epoch.checked_add(1).expect("view epoch exhausted");
         let Some(generation) = self.generations.get(&section).copied() else { return; };
         for k in 0..bytes.div_ceil(K64) {
             let key = (generation, offset + (k * K64) as u64);
@@ -359,6 +363,7 @@ impl Views {
         self.forget_view(at);
         let generation = self.generation(section);
         self.views.insert(at, (len, section, offset));
+        self.mapping_epoch = self.mapping_epoch.checked_add(1).expect("view epoch exhausted");
         for k in 0..len.div_ceil(K64) {
             let shown = self.pages.entry((generation, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
@@ -545,12 +550,31 @@ pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)
 }
 
 /// A complete 64 KiB page backed by one registered section lifetime.
-pub(crate) fn canonical_page(at: usize) -> Option<(u64, u64)> {
+fn canonical_page_in(v: &Views, at: usize) -> Option<(u64, u64)> {
     if !at.is_multiple_of(K64) || at.checked_add(K64).is_none() { return None; }
-    let v = views();
     let Cover::Run(section, offset) = cover_in(&v.views, at, K64) else { return None; };
     if !offset.is_multiple_of(K64 as u64) { return None; }
     v.key(section, offset)
+}
+
+pub(crate) fn canonical_page(at: usize) -> Option<(u64, u64)> {
+    canonical_page_in(&views(), at)
+}
+
+/// Check every published canonical directory entry against one coherent
+/// mapping-table observation. The iterator is not consumed if unchanged.
+/// No memory-manager callbacks or GPU waits under VIEWS.
+pub(crate) fn canonical_invalidations(
+    previous: u64,
+    pages: impl Iterator<Item = (u64, (u64, u64))>,
+) -> (u64, Vec<u64>) {
+    let v = views();
+    if v.mapping_epoch == previous { return (previous, Vec::new()); }
+    let invalid = pages.filter_map(|(page, key)| {
+        let at = page.checked_mul(K64 as u64).and_then(|at| usize::try_from(at).ok());
+        (at.and_then(|at| canonical_page_in(&v, at)) != Some(key)).then_some(page)
+    }).collect();
+    (v.mapping_epoch, invalid)
 }
 
 /// Capture a complete canonical page only while its mapping is stable.
@@ -1776,4 +1800,22 @@ mod v24_physical_overlap_tests {
         physical_spans_in(&v, K64 * 2, K64 * 2 + 16, &mut new);
         assert!(!old[0].aliases(new[0]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn v24_mapping_epoch_changes_on_effective_view_lifetime_changes() {
+    let mut v = Views::new();
+    assert_eq!(v.mapping_epoch, 0);
+    v.map_view(K64, K64, 17, 0);
+    let before = v.mapping_epoch;
+    let key = canonical_page_in(&v, K64).unwrap();
+    v.forget_view(2 * K64);
+    assert_eq!(v.mapping_epoch, before);
+    v.forget_view(K64);
+    assert!(v.mapping_epoch > before);
+    assert_eq!(canonical_page_in(&v, K64), None);
+    v.forget_section(17);
+    v.map_view(K64, K64, 17, 0);
+    assert_ne!(canonical_page_in(&v, K64), Some(key));
 }
