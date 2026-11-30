@@ -396,13 +396,20 @@ fn umcl_admit(budget: u64, used: u64, size: u64) -> bool {
 
 static UMCL_ADMISSION: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+// V24 batches admission telemetry instead of logging the first eight
+// accepted allocations again on every sweep. Refusals remain visible.
+fn umcl_batched_telemetry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_UMCL_TELEMETRY").is_some_and(|v| v == "1"))
+}
+
 fn umcl_room(size: u64, kind: &'static str, memory: Option<[u64; 4]>) -> bool {
     if !umcl_enabled() { return true; }
     let allowed = memory.is_some_and(|[budget, used, ..]| umcl_admit(budget, used, size));
     let index = usize::from(!allowed);
     let count = UMCL_ADMISSION[index].fetch_add(1, Ordering::Relaxed) + 1;
     if !allowed { UMCL_ADMISSION[2].fetch_add(size, Ordering::Relaxed); }
-    if count <= 8 || count.is_power_of_two() {
+    if (!umcl_batched_telemetry() || !allowed) && (count <= 8 || count.is_power_of_two()) {
         tracing::info!(kind, allowed, size, count, ?memory,
             "UMCL admission (existing placement and fallback retained)");
     }
