@@ -1067,6 +1067,24 @@ impl Memory {
                 latest_writer = latest_writer.max(writer);
                 latest_writer_retired = latest_writer_retired.max(retired);
             }
+            if crate::shadow::piece_ledger_enabled() {
+                let mut tracked = 0usize;
+                let mut uploads_pending = 0usize;
+                let mut writers_pending = 0usize;
+                let mut observed = 0usize;
+                for backing in self.canonical.values() {
+                    let shadow = &self.copies[backing.copy];
+                    let offset = backing.at - shadow.span().0 as usize;
+                    if let Some(epoch) = shadow.piece_epoch(shadow.card_piece_of(offset)) {
+                        tracked += 1;
+                        uploads_pending += usize::from(epoch.upload > epoch.upload_retired);
+                        writers_pending += usize::from(epoch.writer > epoch.writer_retired);
+                        observed += usize::from(epoch.changed_observed != 0);
+                    }
+                }
+                tracing::info!(tracked, uploads_pending, writers_pending, observed,
+                    "V24 canonical arena piece observations (not ownership proof)");
+            }
             tracing::info!(physical_pages = self.canonical.len(),
                 pending_upload_arenas, latest_upload, latest_retired,
                 pending_writer_arenas, latest_writer, latest_writer_retired,
