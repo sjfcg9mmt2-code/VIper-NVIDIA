@@ -379,6 +379,52 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+// UMCL V0.6: opt-in, conservative admission policy on the existing
+// shadow implementation. Never changes the backing of a live resource.
+fn umcl_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UMCL").is_some_and(|v| v == "1"))
+}
+
+fn umcl_admit(budget: u64, used: u64, size: u64) -> bool {
+    // Preserve both a proportional and an absolute reserve. Fail closed
+    // on arithmetic overflow and on zero/unknown budgets.
+    let reserve = (budget / 10).max(256 << 20);
+    budget.checked_sub(reserve)
+        .is_some_and(|limit| used.checked_add(size).is_some_and(|end| end <= limit))
+}
+
+static UMCL_ADMISSION: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn umcl_room(size: u64, kind: &'static str, memory: Option<[u64; 4]>) -> bool {
+    if !umcl_enabled() { return true; }
+    let allowed = memory.is_some_and(|[budget, used, ..]| umcl_admit(budget, used, size));
+    let index = usize::from(!allowed);
+    let count = UMCL_ADMISSION[index].fetch_add(1, Ordering::Relaxed) + 1;
+    if !allowed { UMCL_ADMISSION[2].fetch_add(size, Ordering::Relaxed); }
+    if count <= 8 || count.is_power_of_two() {
+        tracing::info!(kind, allowed, size, count, ?memory,
+            "UMCL admission (existing placement and fallback retained)");
+    }
+    allowed
+}
+
+#[cfg(test)]
+mod umcl_tests {
+    use super::umcl_admit;
+    #[test]
+    fn budget_reserve_and_overflow() {
+        let gib = 1u64 << 30;
+        assert!(umcl_admit(16*gib, 12*gib, gib));
+        assert!(!umcl_admit(16*gib, 14*gib, gib));
+        assert!(!umcl_admit(0, 0, 1));
+        assert!(!umcl_admit(256<<20, 0, 1));
+        assert!(!umcl_admit(u64::MAX, u64::MAX, 1));
+        assert!(umcl_admit(gib, 0, 768<<20));
+        assert!(!umcl_admit(gib, 0, (768<<20)+1));
+    }
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
@@ -422,6 +468,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
+    if umcl_enabled() && !umcl_room(size, "buffer", host.video_memory()) { return None; }
     if !host.card_ready() {
         return None;
     }
@@ -563,6 +610,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    if umcl_enabled() && !umcl_room(size, "mapped-window", host.video_memory()) { return None; }
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 10 * 8
     {
@@ -596,6 +644,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let host = host()?;
+    if umcl_enabled() && !umcl_room(size, "window", host.video_memory()) { return None; }
     if !host.card_ready() {
         return None;
     }
@@ -2551,6 +2600,7 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    if umcl_enabled() && !umcl_room(size, "mapped-buffer", host.video_memory()) { return None; }
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 10 * 8
     {
@@ -3447,6 +3497,15 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    if umcl_enabled() {
+        let allowed = UMCL_ADMISSION[0].swap(0, Ordering::Relaxed);
+        let refused = UMCL_ADMISSION[1].swap(0, Ordering::Relaxed);
+        let refused_bytes = UMCL_ADMISSION[2].swap(0, Ordering::Relaxed);
+        if allowed != 0 || refused != 0 {
+            tracing::info!(allowed, refused, refused_bytes,
+                "UMCL residency admission since sweep");
+        }
+    }
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -5994,6 +6053,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = room && (!umcl_enabled() || umcl_room(len, "address-arena", host.video_memory()));
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
