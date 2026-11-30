@@ -1054,14 +1054,22 @@ impl Memory {
             let mut pending_upload_arenas = 0usize;
             let mut latest_upload = 0u64;
             let mut latest_retired = 0u64;
+            let mut pending_writer_arenas = 0usize;
+            let mut latest_writer = 0u64;
+            let mut latest_writer_retired = 0u64;
             for &(copy, _) in &self.arenas {
                 let (submitted, completed) = self.copies[copy].upload_progress();
                 pending_upload_arenas += usize::from(submitted > completed);
                 latest_upload = latest_upload.max(submitted);
                 latest_retired = latest_retired.max(completed);
+                let (writer, retired) = self.copies[copy].writer_progress();
+                pending_writer_arenas += usize::from(writer > retired);
+                latest_writer = latest_writer.max(writer);
+                latest_writer_retired = latest_writer_retired.max(retired);
             }
             tracing::info!(physical_pages = self.canonical.len(),
                 pending_upload_arenas, latest_upload, latest_retired,
+                pending_writer_arenas, latest_writer, latest_writer_retired,
                 aliases = self.canonical.values().map(|b| b.refs).sum::<usize>(),
                 quarantined = self.canonical_quarantined,
                 captures = s.captures, retries = s.capture_retries, forced_bytes = s.forced_bytes,
