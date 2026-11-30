@@ -765,7 +765,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let ranges = std::mem::take(&mut *dirty);
+                let ranges = if crate::toggled!("VICTORY_V24_DIRTY_PLAN") {
+                    joined_in_place(ranges)
+                } else { joined(ranges) };
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -967,6 +970,40 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+// Same coverage and ordering as joined(), but keep the dirty vector's
+// allocation. No gaps are bridged: clean shader-owned bytes remain clean.
+fn joined_in_place(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut n = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if n > 0 && from <= ranges[n - 1].1 {
+            ranges[n - 1].1 = ranges[n - 1].1.max(to);
+        } else {
+            ranges[n] = (from, to);
+            n += 1;
+        }
+    }
+    ranges.truncate(n);
+    ranges
+}
+
+#[cfg(test)]
+#[test]
+fn v24_dirty_plan_in_place_matches_legacy_join() {
+    let mut state = 17u32;
+    for count in [0, 1, 2, 17, 1024, 8192] {
+        let mut ranges = Vec::new();
+        for _ in 0..count {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let a = (state as usize % 65536) * 4;
+            ranges.push((a, a + ((state >> 24) as usize % 64) * 4));
+        }
+        assert_eq!(joined_in_place(ranges.clone()), joined(ranges));
+    }
+    assert_eq!(joined_in_place(vec![(4,8),(0,4),(12,16)]), vec![(0,8),(12,16)]);
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
