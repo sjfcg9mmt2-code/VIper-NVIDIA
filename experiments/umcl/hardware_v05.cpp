@@ -1,7 +1,10 @@
 // Standalone UMCL hardware-backed prototype. Reuse validated V0.3 helpers.
+#pragma push_macro("main")
+#undef main
 #define main umcl_v03_main
 #include "hardware_v03.cpp"
 #undef main
+#pragma pop_macro("main")
 #include <d3dcompiler.h>
 #include <map>
 #include <memory>
