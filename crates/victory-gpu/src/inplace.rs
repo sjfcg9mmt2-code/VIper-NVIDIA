@@ -520,12 +520,25 @@ pub(crate) fn physical_spans(ranges: &[(usize, usize)]) -> Vec<PhysicalSpan> {
 pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)]) -> bool {
     if writes.is_empty() || reads.is_empty() { return false; }
     let v = views();
+    // Most mappings belong to unrelated sections. Index the writer
+    // generations once rather than comparing each read to every writer.
+    let mut sorted = writes.to_vec();
+    sorted.sort_unstable_by_key(|w| (w.generation, w.offset));
     let mut scratch = Vec::new();
+    let mut work = 0usize;
+    const MAX_COMPARISONS: usize = 65_536;
     for &(from, to) in reads {
         scratch.clear();
         physical_spans_in(&v, from, to, &mut scratch);
-        if scratch.iter().any(|r| writes.iter().any(|w| w.aliases(*r))) {
-            return true;
+        for read in &scratch {
+            let first = sorted.partition_point(|w| w.generation < read.generation);
+            for w in sorted[first..].iter().take_while(|w| w.generation == read.generation && w.offset < read.end) {
+                work += 1;
+                if w.aliases(*read) { return true; }
+                // Bounded CPU cost; cannot establish absence of conflict
+                // within budget, so conservatively settle the flights.
+                if work >= MAX_COMPARISONS { return true; }
+            }
         }
     }
     false
