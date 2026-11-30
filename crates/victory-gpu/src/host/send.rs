@@ -110,6 +110,58 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    migration: Option<Migration>,
+}
+
+// The private submission snapshot has no guest aliases and is immutable
+// after preparation. Copy only this snapshot, never a live shadow buffer.
+// All objects remain owned by CardPlan until the graphics fence retires it.
+struct Migration {
+    local: ID3D12Resource,
+    _allocator: ID3D12CommandAllocator,
+    _list: ID3D12GraphicsCommandList,
+    _fence: ID3D12Fence,
+}
+
+fn migration_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_ASYNC_MIGRATION").is_some_and(|v| v == "1"))
+}
+
+fn migration_admit(bytes: u64, budget: u64, used: u64) -> bool {
+    (8 << 20..=128 << 20).contains(&bytes)
+        && used.checked_add(bytes).is_some_and(|end| end <= budget.saturating_sub((budget / 10).max(512 << 20)))
+}
+
+fn migrate(host: &Host, source: &ID3D12Resource, bytes: u64) -> Option<Migration> {
+    if !migration_enabled() || on_card() { return None; }
+    let [budget, used, ..] = host.video_memory()?;
+    if !migration_admit(bytes, budget, used) { return None; }
+    static QUEUE: OnceLock<Option<ID3D12CommandQueue>> = OnceLock::new();
+    // SAFETY: plain D3D12 creation. No live GPU data is changed by failure.
+    unsafe {
+        let queue = QUEUE.get_or_init(|| host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
+        }).ok()).as_ref()?;
+        let local = host.uav_buffer(bytes)?;
+        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        list.CopyBufferRegion(&local, 0, source, 0, bytes);
+        list.Close().ok()?;
+        let command: ID3D12CommandList = list.cast().ok()?;
+        // Past submission, no fallback may drop these objects early.
+        queue.ExecuteCommandLists(&[Some(command)]);
+        if let Err(e) = queue.Signal(&fence, 1).and_then(|()| host.queue.Wait(&fence, 1)) {
+            fail(format_args!("V24 snapshot migration fence failed: {e}"));
+        }
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            tracing::info!(count, bytes, "V24 private upload snapshot migrated by copy queue");
+        }
+        Some(Migration { local, _allocator: allocator, _list: list, _fence: fence })
+    }
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -165,11 +217,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        migration: None,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    // Graphics completion implies copy completion (the queue waited on it).
+    memory.migration = None;
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -257,7 +312,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let mut memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -316,6 +371,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     if !combined { crate::shadow::copy_all(moves); }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    memory.migration = migrate(host, &memory.buffer, at);
     Some(Own { memory, copies })
 }
 
@@ -333,6 +389,7 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
     ) {
+        let source = self.memory.migration.as_ref().map_or(&self.memory.buffer, |m| &m.local);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -340,7 +397,7 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -367,7 +424,7 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.buffer.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -404,4 +461,13 @@ mod v24_spare_tests {
         assert_eq!(spare_limit(768 << 20, None, true), 768 << 20);
         assert_eq!(spare_limit(768 << 20, Some(1024 << 20), false), 768 << 20);
     }
+}
+
+#[test]
+fn v24_migration_admission() {
+    assert!(migration_admit(32 << 20, 16 << 30, 12 << 30));
+    assert!(!migration_admit(32 << 20, 16 << 30, 15 << 30));
+    assert!(!migration_admit(1 << 20, 16 << 30, 0));
+    assert!(!migration_admit(256 << 20, 16 << 30, 0));
+    assert!(!migration_admit(32 << 20, u64::MAX, u64::MAX));
 }
