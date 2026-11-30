@@ -199,6 +199,9 @@ struct Memory {
     next_page_lifetime: u64,
     /// Their numbers in the order they came, and where the sweep is.
     order: Vec<u64>,
+    // Avoid duplicate sweep entries when a virtual address is remapped
+    // and reattached before its previous sweep position is visited.
+    order_members: std::collections::HashSet<u64>,
     sweep: usize,
     /// Windows of title memory itself ([`Memory::map`]).
     windows: usize,
@@ -294,6 +297,7 @@ impl Memory {
             canonical_quarantined: 0,
             next_page_lifetime: 0,
             order: Vec::new(),
+            order_members: Default::default(),
             sweep: 0,
             windows: 0,
             packed: HashMap::new(),
@@ -507,6 +511,12 @@ impl Memory {
         self.next_page_lifetime
     }
 
+    fn note_page_order(&mut self, page: u64) {
+        if !canonical_arena_enabled() || self.order_members.insert(page) {
+            self.order.push(page);
+        }
+    }
+
     fn attach_canonical(&mut self, page: u64) -> bool {
         let Some(key) = Self::physical_page(page) else { return false; };
         let Some(backing) = self.canonical.get_mut(&key) else { return false; };
@@ -517,7 +527,7 @@ impl Memory {
         self.pages.insert(page, Held { canonical: Some(key), lifetime, at, copy, taken, looked: u64::MAX,
             born: self.frame, owners: 0, theirs: false });
         self.canonical_virtual.insert(page, key);
-        self.order.push(page);
+        self.note_page_order(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
         crate::watch::wrote(self.entry(page) as usize, 8);
         tracing::debug!(page, ?key, copy, "V24 shared writable arena alias");
@@ -546,7 +556,7 @@ impl Memory {
                 return false;
             }
         }
-        self.order.push(page);
+        self.note_page_order(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
         if let Some(key) = canonical {
             self.canonical_virtual.insert(page, key);
@@ -615,6 +625,7 @@ impl Memory {
     // explicitly named by the current list (indirect shader pointers).
     // Invalidation does not allocate a replacement or recycle backing.
     fn reconcile_canonical_mappings(&mut self) {
+        if self.canonical_virtual.is_empty() { return; }
         let (epoch, invalid) = crate::inplace::canonical_invalidations(
             self.mapping_epoch, self.canonical_virtual.iter().map(|(&p, &k)| (p, k)));
         if epoch == self.mapping_epoch { return; }
@@ -682,6 +693,7 @@ impl Memory {
                 self.bring(page, page + 1);
             } else {
                 self.order.swap_remove(self.sweep);
+                if canonical_arena_enabled() { self.order_members.remove(&page); }
                 if self.order.is_empty() {
                     break;
                 }
