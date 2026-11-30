@@ -469,6 +469,68 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     v.key(section, offset + within as u64).and_then(|key| v.pages.get(&key)).cloned().unwrap_or_default()
 }
 
+/// Physical interval in one section lifetime. The virtual origin is retained
+/// to distinguish cross-alias dependencies from the existing same-view path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalSpan {
+    generation: u64,
+    offset: u64,
+    end: u64,
+    virtual_start: usize,
+}
+
+impl PhysicalSpan {
+    pub(crate) fn aliases(self, other: Self) -> bool {
+        self.generation == other.generation && self.offset < other.end
+            && other.offset < self.end
+            && (self.virtual_start as i128 - self.offset as i128)
+                != (other.virtual_start as i128 - other.offset as i128)
+    }
+}
+
+// Walk view intervals, not individual 64 KiB pages. All ranges are half-open.
+// The caller supplies a scratch vector so no per-page allocations are needed.
+fn physical_spans_in(v: &Views, from: usize, to: usize, out: &mut Vec<PhysicalSpan>) {
+    if from >= to { return; }
+    let first = v.views.range(..=from).next_back()
+        .filter(|(base, view)| base.saturating_add(view.0) > from)
+        .map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(from)..to) {
+        let lo = base.max(from);
+        let hi = base.saturating_add(bytes).min(to);
+        if lo >= hi { continue; }
+        let Some(&generation) = v.generations.get(&section) else { continue; };
+        let Some(offset) = offset.checked_add((lo - base) as u64) else { continue; };
+        let Some(end) = offset.checked_add((hi - lo) as u64) else { continue; };
+        out.push(PhysicalSpan { generation, offset, end, virtual_start: lo });
+    }
+}
+
+/// Resolve the known physical portions of declared writes. Keep even
+/// single-view ranges: another view may be mapped while a flight is alive.
+pub(crate) fn physical_spans(ranges: &[(usize, usize)]) -> Vec<PhysicalSpan> {
+    let v = views();
+    let mut out = Vec::new();
+    for &(from, to) in ranges { physical_spans_in(&v, from, to, &mut out); }
+    out
+}
+
+/// Detect a cross-alias overlap with previously captured physical ranges.
+/// Read the mapping table once, then drop its lock before any GPU wait.
+pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)]) -> bool {
+    if writes.is_empty() || reads.is_empty() { return false; }
+    let v = views();
+    let mut scratch = Vec::new();
+    for &(from, to) in reads {
+        scratch.clear();
+        physical_spans_in(&v, from, to, &mut scratch);
+        if scratch.iter().any(|r| writes.iter().any(|w| w.aliases(*r))) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Identity of a contiguous aliased physical byte range, while the current
 /// mapping is registered. Consumers must not infer ownership from this key:
 /// it describes location and lifetime, not the bytes' version or readiness.
@@ -1637,5 +1699,41 @@ mod v24_physical_identity_tests {
         assert_eq!(v.pages[&old], vec![K64 * 2]);
         assert_eq!(v.pages[&new], vec![K64]);
         assert_eq!(v.pages_twice, 0);
+    }
+}
+
+
+#[cfg(test)]
+mod v24_physical_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn v24_physical_overlap_checks_exact_bytes_and_distinct_aliases() {
+        let mut v = Views::new();
+        v.map_view(K64, K64 * 2, 17, 0);
+        v.map_view(K64 * 8, K64, 17, K64 as u64);
+        let resolve = |from, to| {
+            let mut spans = Vec::new();
+            physical_spans_in(&v, from, to, &mut spans);
+            spans
+        };
+        let w = resolve(K64 * 2 + 10, K64 * 2 + 20)[0];
+        assert!(w.aliases(resolve(K64 * 8 + 15, K64 * 8 + 21)[0]));
+        assert!(!w.aliases(resolve(K64 * 8 + 20, K64 * 8 + 21)[0]));
+        assert!(!w.aliases(resolve(K64 * 2 + 15, K64 * 2 + 21)[0]));
+        assert!(resolve(K64 * 5, K64 * 6).is_empty());
+    }
+
+    #[test]
+    fn v24_physical_overlap_ignores_recycled_section_generation() {
+        let mut v = Views::new();
+        v.map_view(K64, K64, 17, 0);
+        let mut old = Vec::new();
+        physical_spans_in(&v, K64, K64 + 16, &mut old);
+        v.forget_section(17);
+        v.map_view(K64 * 2, K64, 17, 0);
+        let mut new = Vec::new();
+        physical_spans_in(&v, K64 * 2, K64 * 2 + 16, &mut new);
+        assert!(!old[0].aliases(new[0]));
     }
 }
