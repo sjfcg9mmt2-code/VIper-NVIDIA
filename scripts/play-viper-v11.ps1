@@ -5,7 +5,7 @@ param(
     [ValidateSet('0','1')][string]$Umcl = '0',
     [switch]$V24,
     [switch]$CanonicalArena,
-    [ValidateSet('Lighting','PipelineRetry','PipelineDiagnostics','UmclTelemetry','Streaming','MemoryPressure','Temporal','AsyncMigration','CanonicalSnapshot','CanonicalOwnership')][string[]]$DisableV24 = @(),
+    [ValidateSet('Lighting','PipelineRetry','PipelineDiagnostics','UmclTelemetry','Streaming','MemoryPressure','Temporal','AsyncMigration','CanonicalSnapshot','CanonicalOwnership','DirtyPlan')][string[]]$DisableV24 = @(),
     [switch]$InputCandidate,
     [switch]$WorldStreaming,
     [switch]$StorageMetrics,
@@ -142,6 +142,7 @@ if ($V24) {
     $more.VICTORY_V24_ASYNC_MIGRATION = $(if ('AsyncMigration' -notin $DisableV24) { '1' } else { '0' })
     $more.VICTORY_V24_CANONICAL_SNAPSHOT = $(if ('CanonicalSnapshot' -notin $DisableV24) { '1' } else { '0' })
     $more.VICTORY_V24_CANONICAL_OWNERSHIP = $(if ('CanonicalOwnership' -notin $DisableV24) { '1' } else { '0' })
+    $more.VICTORY_V24_DIRTY_PLAN = $(if ('DirtyPlan' -notin $DisableV24) { '1' } else { '0' })
 }
 
 $more.VICTORY_LOG = 'info'
