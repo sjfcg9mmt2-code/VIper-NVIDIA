@@ -2458,6 +2458,20 @@ struct CardRange {
 impl CardPlan {
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
+    // Called only after the compare's graphics work has completed. A
+    // flagged hash is evidence of a change, not a guaranteed complete
+    // byte version (uncompared or suspect-only pieces are not evidence).
+    fn observe_piece_changes(&self, differs: &[u32]) {
+        if !crate::shadow::piece_ledger_enabled() { return; }
+        for r in self.ranges.iter().filter(|r| r.compared && !r.picked) {
+            for p in 0..r.span.pieces {
+                if differs.get((r.at+p) as usize).is_some_and(|&d| torn::flagged(d)) {
+                    r.shadow.note_piece_epochs(r.span.first+p, 1, crate::shadow::PieceEvent::ChangedObserved, self.upload_number);
+                }
+            }
+        }
+    }
+
     fn picked_found(&self, differs: &[u32]) {
         for r in self.ranges.iter().filter(|r| r.picked) {
             let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
@@ -2496,6 +2510,7 @@ struct CardPlan {
     uploads: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
     upload_number: u64,
     writers: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    piece_uploads: Vec<(std::sync::Arc<crate::shadow::Shadow>, u32, u32)>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5088,6 +5103,17 @@ impl Host {
                 Some((shadow.clone(), bytes))
             }).collect()
         } else { Vec::new() };
+        let mut piece_uploads = Vec::new();
+        if crate::shadow::piece_ledger_enabled() {
+            for (shadow, ranges) in &dirty {
+                let spans = crate::shadow::joined_piece_runs(ranges.iter()
+                    .filter(|&&(a,b)| a < b).map(|&(a,b)| shadow.card_run(a,b)).collect());
+                for span in spans {
+                    shadow.note_piece_epochs(span.first, span.pieces, crate::shadow::PieceEvent::Upload, upload_number);
+                    piece_uploads.push((shadow.clone(), span.first, span.pieces));
+                }
+            }
+        }
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -5099,6 +5125,7 @@ impl Host {
             uploads,
             upload_number,
             writers: Vec::new(),
+            piece_uploads,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5158,6 +5185,11 @@ impl Host {
                 }
             }
             V24_WRITERS_ISSUED.fetch_add(plan.writers.len() as u64, Ordering::Relaxed);
+        }
+        if crate::shadow::piece_ledger_enabled() {
+            for r in plan.ranges.iter().filter(|r| !r.picked) {
+                r.shadow.note_piece_epochs(r.span.first, r.span.pieces, crate::shadow::PieceEvent::Writer, upload_number);
+            }
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
@@ -5226,6 +5258,14 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
+        if crate::shadow::piece_ledger_enabled() {
+            for (shadow, first, count) in &plan.piece_uploads {
+                shadow.note_piece_epochs(*first, *count, crate::shadow::PieceEvent::UploadRetired, plan.upload_number);
+            }
+            for r in plan.ranges.iter().filter(|r| !r.picked) {
+                r.shadow.note_piece_epochs(r.span.first, r.span.pieces, crate::shadow::PieceEvent::WriterRetired, plan.upload_number);
+            }
+        }
         // card_done follows the graphics completion and readback path.
         // This records only upload retirement, never shader data currency.
         for shadow in &plan.writers {
@@ -5332,6 +5372,7 @@ impl Host {
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
+                plan.observe_piece_changes(differs);
                 plan.picked_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -5787,6 +5828,7 @@ impl Host {
         // where the bytes come down.
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
+        plan.observe_piece_changes(differs);
         plan.picked_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
