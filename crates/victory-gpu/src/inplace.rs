@@ -544,6 +544,15 @@ pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)
     false
 }
 
+/// A complete 64 KiB page backed by one registered section lifetime.
+pub(crate) fn canonical_page(at: usize) -> Option<(u64, u64)> {
+    if !at.is_multiple_of(K64) || at.checked_add(K64).is_none() { return None; }
+    let v = views();
+    let Cover::Run(section, offset) = cover_in(&v.views, at, K64) else { return None; };
+    if !offset.is_multiple_of(K64 as u64) { return None; }
+    v.key(section, offset)
+}
+
 /// Identity of a contiguous aliased physical byte range, while the current
 /// mapping is registered. Consumers must not infer ownership from this key:
 /// it describes location and lifetime, not the bytes' version or readiness.
