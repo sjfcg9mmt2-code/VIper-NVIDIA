@@ -46,7 +46,43 @@ impl UploadProgress {
     }
 }
 
+// A diagnostic ledger of per-64 KiB shadow pieces. Epochs are submission
+// observations, not assertions that every byte of a piece was overwritten.
+// Untracked oversized resources explicitly return None.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PieceEpoch {
+    pub(crate) upload: u64,
+    pub(crate) upload_retired: u64,
+    pub(crate) writer: u64,
+    pub(crate) writer_retired: u64,
+    pub(crate) changed_observed: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PieceEvent { Upload, UploadRetired, Writer, WriterRetired, ChangedObserved }
+
+impl PieceEpoch {
+    fn note(&mut self, event: PieceEvent, number: u64) {
+        let target = match event {
+            PieceEvent::Upload => &mut self.upload,
+            PieceEvent::UploadRetired => &mut self.upload_retired,
+            PieceEvent::Writer => &mut self.writer,
+            PieceEvent::WriterRetired => &mut self.writer_retired,
+            PieceEvent::ChangedObserved => &mut self.changed_observed,
+        };
+        *target = (*target).max(number);
+    }
+}
+
+const LEDGER_PIECES: usize = 4096;
+
+pub(crate) fn piece_ledger_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_PIECE_LEDGER").is_some_and(|v| v == "1"))
+}
+
 pub(crate) struct Shadow {
+    piece_epochs: Mutex<Option<Vec<PieceEpoch>>>,
     upload_progress: UploadProgress,
     // Declared shader-write plans, not a byte-level modification proof.
     writer_progress: UploadProgress,
@@ -3730,6 +3766,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            piece_epochs: Mutex::new(None),
             upload_progress: UploadProgress::default(),
             writer_progress: UploadProgress::default(),
             landings: Mutex::default(),
@@ -4984,6 +5021,23 @@ impl Shadow {
 
     pub(crate) fn writer_retired(&self, number: u64) {
         self.writer_progress.complete(number);
+    }
+
+    pub(crate) fn note_piece_epochs(&self, first: u32, count: u32, event: PieceEvent, number: u64) {
+        if !piece_ledger_enabled() || count == 0 { return; }
+        let pieces = ((self.start as usize % PAGE).saturating_add(self.len as usize)).div_ceil(PAGE);
+        if pieces > LEDGER_PIECES { return; }
+        let first = first as usize;
+        let end = first.saturating_add(count as usize).min(pieces);
+        if first >= end { return; }
+        let mut ledger = self.piece_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        let ledger = ledger.get_or_insert_with(|| vec![PieceEpoch::default(); pieces]);
+        for piece in &mut ledger[first..end] { piece.note(event, number); }
+    }
+
+    pub(crate) fn piece_epoch(&self, piece: u32) -> Option<PieceEpoch> {
+        self.piece_epochs.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref()?.get(piece as usize).copied()
     }
 
     pub(crate) fn writer_progress(&self) -> (u64, u64) {
@@ -6619,4 +6673,21 @@ fn v24_writer_retirement_does_not_complete_newer_writer_or_upload() {
     assert_eq!(writers.observe(), (12, 11));
     writers.complete(12);
     assert_eq!(writers.observe(), (12, 12));
+}
+
+#[cfg(test)]
+#[test]
+fn v24_piece_epochs_do_not_confuse_partial_events_or_later_writes() {
+    let mut pages = [PieceEpoch::default(); 3];
+    pages[0].note(PieceEvent::Upload, 9);
+    pages[1].note(PieceEvent::Writer, 10);
+    pages[1].note(PieceEvent::Writer, 12);
+    pages[1].note(PieceEvent::ChangedObserved, 10);
+    pages[1].note(PieceEvent::WriterRetired, 10);
+    pages[0].note(PieceEvent::UploadRetired, 9);
+    assert_eq!((pages[0].upload, pages[0].upload_retired, pages[0].writer), (9,9,0));
+    assert_eq!((pages[1].writer, pages[1].writer_retired, pages[1].changed_observed), (12,10,10));
+    assert_eq!(pages[2], PieceEpoch::default());
+    pages[1].note(PieceEvent::ChangedObserved, 8);
+    assert_eq!(pages[1].changed_observed, 10);
 }
