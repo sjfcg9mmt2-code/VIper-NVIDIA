@@ -118,9 +118,34 @@ pub(super) struct Memory {
 // All objects remain owned by CardPlan until the graphics fence retires it.
 struct Migration {
     local: ID3D12Resource,
-    _allocator: ID3D12CommandAllocator,
-    _list: ID3D12GraphicsCommandList,
-    _fence: ID3D12Fence,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    value: u64,
+    capacity: u64,
+    _reservation: MigrationReservation,
+}
+
+// The singleton host owns the device; these objects are free-threaded.
+// A slot is exclusively owned by a submission or the retired pool.
+unsafe impl Send for Migration {}
+
+const MIGRATION_SLOTS: u64 = 2;
+static MIGRATION_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIGRATION_SPARE: Mutex<Vec<Migration>> = Mutex::new(Vec::new());
+
+struct MigrationReservation;
+impl MigrationReservation {
+    fn take() -> Option<Self> {
+        MIGRATION_LIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n|
+            (n < MIGRATION_SLOTS).then_some(n + 1)).ok()?;
+        Some(Self)
+    }
+}
+impl Drop for MigrationReservation {
+    fn drop(&mut self) {
+        MIGRATION_LIVE.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn migration_enabled() -> bool {
@@ -133,34 +158,86 @@ fn migration_admit(bytes: u64, budget: u64, used: u64) -> bool {
         && used.checked_add(bytes).is_some_and(|end| end <= budget.saturating_sub((budget / 10).max(512 << 20)))
 }
 
+fn migration_capacity(bytes: u64) -> Option<u64> {
+    (8 << 20..=128 << 20).contains(&bytes).then(|| bytes.next_power_of_two())
+}
+
+fn migration_pressure() -> bool {
+    crate::residency::pressured()
+        || crate::residency::headroom().is_some_and(|n| n < 1536 << 20)
+}
+
+fn migration_stat(counter: &std::sync::atomic::AtomicU64, reason: &'static str, bytes: u64) {
+    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        tracing::info!(count, bytes, reason, slots = MIGRATION_LIVE.load(Ordering::Acquire),
+            "V24 snapshot migration");
+    }
+}
+
+static MIGRATION_NEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIGRATION_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MIGRATION_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn migrate(host: &Host, source: &ID3D12Resource, bytes: u64) -> Option<Migration> {
     if !migration_enabled() || on_card() { return None; }
+    let capacity = migration_capacity(bytes)?;
+    let mut pool = MIGRATION_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if migration_pressure() {
+        pool.clear();
+        migration_stat(&MIGRATION_FALLBACK, "system pressure", bytes);
+        return None;
+    }
     let [budget, used, ..] = host.video_memory()?;
-    if !migration_admit(bytes, budget, used) { return None; }
+    // Deliberately conservative for reused slots too. Budget samples may lag;
+    // the two-slot hard limit bounds all live and cached local allocations.
+    if !migration_admit(capacity, budget, used.saturating_add(128 << 20)) {
+        pool.clear();
+        migration_stat(&MIGRATION_FALLBACK, "local budget", bytes);
+        return None;
+    }
     static QUEUE: OnceLock<Option<ID3D12CommandQueue>> = OnceLock::new();
-    // SAFETY: plain D3D12 creation. No live GPU data is changed by failure.
+    // SAFETY: a retired slot has passed its graphics completion fence,
+    // which is ordered behind its copy fence. No active slot enters the pool.
     unsafe {
         let queue = QUEUE.get_or_init(|| host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
         }).ok()).as_ref()?;
-        let local = host.uav_buffer(bytes)?;
-        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
-        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
-        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-        list.CopyBufferRegion(&local, 0, source, 0, bytes);
-        list.Close().ok()?;
-        let command: ID3D12CommandList = list.cast().ok()?;
-        // Past submission, no fallback may drop these objects early.
+        let fit = pool.iter().enumerate().filter(|(_, m)| m.capacity >= capacity)
+            .min_by_key(|(_, m)| m.capacity).map(|(i, _)| i);
+        let (mut slot, reused) = if let Some(i) = fit {
+            let m = pool.swap_remove(i);
+            m.allocator.Reset().ok()?;
+            m.list.Reset(&m.allocator, None).ok()?;
+            (m, true)
+        } else {
+            // Remove undersized retired slots before trying to reserve a new one.
+            pool.clear();
+            let Some(reservation) = MigrationReservation::take() else {
+                migration_stat(&MIGRATION_FALLBACK, "slots busy", bytes);
+                return None;
+            };
+            let local = host.uav_buffer(capacity)?;
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            (Migration { local, allocator, list, fence, value: 0, capacity, _reservation: reservation }, false)
+        };
+        drop(pool);
+        slot.value = slot.value.checked_add(1)?;
+        // Copy the used snapshot extent, not the rounded allocation capacity.
+        // Both queues use buffer COMMON promotion/decay; the consumer reads only.
+        slot.list.CopyBufferRegion(&slot.local, 0, source, 0, bytes);
+        slot.list.Close().ok()?;
+        let command: ID3D12CommandList = slot.list.cast().ok()?;
         queue.ExecuteCommandLists(&[Some(command)]);
-        if let Err(e) = queue.Signal(&fence, 1).and_then(|()| host.queue.Wait(&fence, 1)) {
-            fail(format_args!("V24 snapshot migration fence failed: {e}"));
+        // No fallback after ExecuteCommandLists: the source and slot are in use.
+        if let Err(e) = queue.Signal(&slot.fence, slot.value) {
+            fail(format_args!("V24 snapshot migration signal failed: {e}"));
         }
-        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if count.is_power_of_two() {
-            tracing::info!(count, bytes, "V24 private upload snapshot migrated by copy queue");
-        }
-        Some(Migration { local, _allocator: allocator, _list: list, _fence: fence })
+        migration_stat(if reused { &MIGRATION_REUSED } else { &MIGRATION_NEW },
+            if reused { "reused" } else { "allocated" }, bytes);
+        Some(slot)
     }
 }
 
@@ -224,7 +301,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 /// The submission has run.
 pub(super) fn give_back(mut memory: Memory) {
     // Graphics completion implies copy completion (the queue waited on it).
-    memory.migration = None;
+    if let Some(slot) = memory.migration.take() {
+        let mut pool = MIGRATION_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if migration_pressure() {
+            pool.clear();
+        } else {
+            pool.push(slot);
+        }
+    }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -443,6 +527,19 @@ impl Own {
                 list.ResourceBarrier(&last);
             }
         }
+        self.wait_migration(host);
+    }
+
+    /// Called under the existing card submission ordering, after recording
+    /// the snapshot consumer. Keep independent earlier graphics work ahead
+    /// of the wait and do not wait on the CPU.
+    pub(super) fn wait_migration(&self, host: &Host) {
+        if let Some(slot) = &self.memory.migration {
+            // SAFETY: the copy queue has already signalled this value.
+            if let Err(e) = unsafe { host.queue.Wait(&slot.fence, slot.value) } {
+                fail(format_args!("V24 snapshot migration graphics wait failed: {e}"));
+            }
+        }
     }
 
     /// The memory, to be kept until the submission has run.
@@ -470,4 +567,15 @@ fn v24_migration_admission() {
     assert!(!migration_admit(1 << 20, 16 << 30, 0));
     assert!(!migration_admit(256 << 20, 16 << 30, 0));
     assert!(!migration_admit(32 << 20, u64::MAX, u64::MAX));
+}
+
+
+#[test]
+fn v24_migration_capacity_boundaries() {
+    assert_eq!(migration_capacity((8 << 20) - 1), None);
+    assert_eq!(migration_capacity(8 << 20), Some(8 << 20));
+    assert_eq!(migration_capacity((8 << 20) + 1), Some(16 << 20));
+    assert_eq!(migration_capacity(128 << 20), Some(128 << 20));
+    assert_eq!(migration_capacity((128 << 20) + 1), None);
+    assert_eq!(migration_capacity(u64::MAX), None);
 }
