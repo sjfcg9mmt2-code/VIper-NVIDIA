@@ -276,11 +276,14 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
-    /// By section and byte offset of a 64 KiB page: the address of that
+    /// By section lifetime generation and byte offset of a 64 KiB page: the address of that
     /// page in every view that shows it. A write through one view of a
     /// page is a write of the bytes every other view shows
     /// (`crate::watch` guards them all).
-    pages: BTreeMap<(usize, u64), Vec<usize>>,
+    pages: BTreeMap<(u64, u64), Vec<usize>>,
+    /// A handle is not a lifetime identity: Windows may recycle its value.
+    generations: BTreeMap<usize, u64>,
+    next_generation: u64,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
@@ -292,13 +295,77 @@ struct Views {
 
 /// Read by many threads at once (write faults, landings), changed when the
 /// runtime maps or unmaps.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    views: BTreeMap::new(),
-    pages: BTreeMap::new(),
-    pages_twice: 0,
-    sections: Vec::new(),
-    whole: Vec::new(),
-});
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views::new());
+
+impl Views {
+    const fn new() -> Self {
+        Self {
+            views: BTreeMap::new(),
+            pages: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            next_generation: 0,
+            pages_twice: 0,
+            sections: Vec::new(),
+            whole: Vec::new(),
+        }
+    }
+
+    fn generation(&mut self, section: usize) -> u64 {
+        if let Some(&generation) = self.generations.get(&section) {
+            return generation;
+        }
+        self.next_generation = self.next_generation.checked_add(1).expect("physical section generation exhausted");
+        self.generations.insert(section, self.next_generation);
+        self.next_generation
+    }
+
+    fn key(&self, section: usize, offset: u64) -> Option<(u64, u64)> {
+        Some((*self.generations.get(&section)?, offset))
+    }
+
+    fn forget_view(&mut self, base: usize) {
+        let Some((bytes, section, offset)) = self.views.remove(&base) else { return; };
+        let Some(generation) = self.generations.get(&section).copied() else { return; };
+        for k in 0..bytes.div_ceil(K64) {
+            let key = (generation, offset + (k * K64) as u64);
+            if let Some(pages) = self.pages.get_mut(&key) {
+                let page = base + k * K64;
+                let before = pages.len();
+                pages.retain(|&shown| shown != page);
+                let after = pages.len();
+                if after == 0 { self.pages.remove(&key); }
+                self.pages_twice = self.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+            }
+        }
+    }
+
+    fn forget_section(&mut self, section: usize) {
+        // Normally all title views have already been unmapped. Defensively
+        // discard stale index entries before a numeric handle can be reused.
+        if self.generations.contains_key(&section) {
+            let old: Vec<usize> = self.views.iter()
+                .filter_map(|(&base, &(_, handle, _))| (handle == section).then_some(base))
+                .collect();
+            for base in old { self.forget_view(base); }
+            self.generations.remove(&section);
+        }
+        self.sections.retain(|s| s.0 != section);
+    }
+
+    fn map_view(&mut self, at: usize, len: usize, section: usize, offset: u64) {
+        if len == 0 { return; }
+        // Runtime normally reports unmapping first. A repeated notification
+        // at the same base must not duplicate alias entries.
+        self.forget_view(at);
+        let generation = self.generation(section);
+        self.views.insert(at, (len, section, offset));
+        for k in 0..len.div_ceil(K64) {
+            let shown = self.pages.entry((generation, offset + (k * K64) as u64)).or_default();
+            shown.push(at + k * K64);
+            self.pages_twice += usize::from(shown.len() == 2);
+        }
+    }
+}
 
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
@@ -312,7 +379,8 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
-    v.sections.retain(|s| s.0 != section);
+    v.forget_section(section);
+    v.generation(section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
@@ -324,6 +392,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        v.forget_section(section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -340,13 +409,7 @@ pub fn title_memory_section_gone(section: usize) {
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
-        }
+        v.map_view(at, len, section, offset);
     }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
@@ -359,30 +422,13 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
     let mut v = views_mut();
-    if v.views.is_empty() {
+    if len == 0 || v.views.is_empty() {
         return;
     }
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        let Some((bytes, section, offset)) = v.views.remove(&base) else {
-            continue;
-        };
-        for k in 0..bytes.div_ceil(K64) {
-            let key = (section, offset + (k * K64) as u64);
-            if let Some(pages) = v.pages.get_mut(&key) {
-                let page = base + k * K64;
-                let before = pages.len();
-                pages.retain(|&shown| shown != page);
-                let after = pages.len();
-                if after == 0 {
-                    v.pages.remove(&key);
-                }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
-            }
-        }
-    }
+    for base in gone { v.forget_view(base); }
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
@@ -398,7 +444,7 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
         let from = start.max(base) & !(K64 - 1);
         for page in (from..end.min(base + bytes)).step_by(K64) {
-            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+            let Some(shown) = v.key(section, offset + (page - base) as u64).and_then(|key| v.pages.get(&key)) else {
                 continue;
             };
             if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
@@ -420,7 +466,7 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     if within >= bytes || !within.is_multiple_of(K64) {
         return Vec::new();
     }
-    v.pages.get(&(section, offset + within as u64)).cloned().unwrap_or_default()
+    v.key(section, offset + within as u64).and_then(|key| v.pages.get(&key)).cloned().unwrap_or_default()
 }
 
 /// The title views that show any of the physical bytes `[offset, offset +
@@ -435,7 +481,7 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
     let mut pages: Vec<usize> = Vec::new();
     let mut at = offset - offset % K64 as u64;
     while at < end {
-        if let Some(shown) = v.pages.get(&(section, at))
+        if let Some(shown) = v.key(section, at).and_then(|key| v.pages.get(&key))
             && shown.len() <= crate::watch::MANY_VIEWS
         {
             pages.extend(shown.iter().copied());
@@ -625,7 +671,7 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
             let offset = offset + within as u64;
             if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
                 let mut shown = [0; 8];
-                let all = v.pages.get(&(section, offset))?;
+                let all = v.pages.get(&v.key(section, offset)?)?;
                 shown.get_mut(..all.len())?.copy_from_slice(all);
                 return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
             }
@@ -1521,5 +1567,61 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod v24_physical_identity_tests {
+    use super::*;
+
+    #[test]
+    fn v24_aliases_share_generation_and_offset() {
+        let mut v = Views::new();
+        v.map_view(K64, K64 * 2, 17, 0);
+        v.map_view(K64 * 8, K64, 17, K64 as u64);
+        let key = v.key(17, K64 as u64).unwrap();
+        assert_eq!(v.pages[&key], vec![K64 * 2, K64 * 8]);
+        assert_eq!(v.pages_twice, 1);
+        v.map_view(K64 * 8, K64, 17, K64 as u64);
+        assert_eq!(v.pages[&key], vec![K64 * 2, K64 * 8]);
+        assert_eq!(v.pages_twice, 1);
+        v.forget_view(K64);
+        assert_eq!(v.pages[&key], vec![K64 * 8]);
+        assert_eq!(v.pages_twice, 0);
+    }
+
+    #[test]
+    fn v24_recycled_section_handle_does_not_reuse_physical_identity() {
+        let mut v = Views::new();
+        v.map_view(K64, K64, 17, 0);
+        v.map_view(K64 * 2, K64, 17, 0);
+        v.map_view(K64 * 3, K64, 18, 0);
+        let old = v.key(17, 0).unwrap();
+        let other = v.key(18, 0).unwrap();
+        v.forget_section(17);
+        assert!(!v.pages.contains_key(&old));
+        assert!(!v.views.contains_key(&K64));
+        assert_eq!(v.pages_twice, 0);
+        assert_eq!(v.pages[&other], vec![K64 * 3]);
+        v.map_view(K64, K64, 17, 0);
+        let new = v.key(17, 0).unwrap();
+        assert_ne!(old, new);
+        assert_ne!(other, new);
+        assert_eq!(v.pages[&new], vec![K64]);
+    }
+
+    #[test]
+    fn v24_remap_changes_the_canonical_page() {
+        let mut v = Views::new();
+        v.map_view(K64, K64, 17, 0);
+        v.map_view(K64 * 2, K64, 17, 0);
+        let old = v.key(17, 0).unwrap();
+        v.map_view(K64, K64, 17, K64 as u64);
+        let new = v.key(17, K64 as u64).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(v.pages[&old], vec![K64 * 2]);
+        assert_eq!(v.pages[&new], vec![K64]);
+        assert_eq!(v.pages_twice, 0);
     }
 }
