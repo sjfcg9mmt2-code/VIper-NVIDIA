@@ -196,6 +196,8 @@ struct Memory {
     /// Slots no longer mapped by any alias; never recycle them into another
     /// physical lifetime while recorded lists may still name this directory.
     canonical_quarantined: usize,
+    // One scratch page reused across capture calls under MEMORY's mutex.
+    canonical_scratch: Vec<u8>,
     next_page_lifetime: u64,
     /// Their numbers in the order they came, and where the sweep is.
     order: Vec<u64>,
@@ -295,6 +297,7 @@ impl Memory {
             canonical_virtual: HashMap::new(),
             mapping_epoch: 0,
             canonical_quarantined: 0,
+            canonical_scratch: Vec::new(),
             next_page_lifetime: 0,
             order: Vec::new(),
             order_members: Default::default(),
@@ -546,8 +549,7 @@ impl Memory {
         let lifetime = self.page_lifetime();
         self.pages.insert(page, Held { canonical, lifetime, at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         if let Some(key) = canonical {
-            let mut scratch = vec![0; PAGE as usize];
-            if !self.capture_arena(page, 0, PAGE as usize, false, None, &mut scratch) {
+            if !self.capture_arena(page, 0, PAGE as usize, false, None) {
                 // No directory entry or GPU-visible address was published.
                 // This is an unpublished reservation, not a retired slot.
                 self.pages.remove(&page);
@@ -585,12 +587,13 @@ impl Memory {
     // shared CPU staging or advance its upload journal. On first use the
     // entire page is initialized before a partial builder upload can occur.
     fn capture_arena(&mut self, page: u64, from: usize, to: usize, whole: bool,
-                     epoch: Option<u64>, scratch: &mut [u8]) -> bool {
+                     epoch: Option<u64>) -> bool {
         let Some(held) = self.pages.get(&page) else { return false; };
         let Some(key) = held.canonical else { return false; };
         let Some(backing) = self.canonical.get_mut(&key) else { return false; };
         if from >= to || to > PAGE as usize { return false; }
-        if !crate::inplace::capture_canonical_page((page * PAGE) as usize, key, scratch) {
+        self.canonical_scratch.resize(PAGE as usize, 0);
+        if !crate::inplace::capture_canonical_page((page * PAGE) as usize, key, &mut self.canonical_scratch) {
             self.stats.capture_retries += 1;
             return false;
         }
@@ -601,7 +604,7 @@ impl Memory {
         let base = at - shadow.span().0 as usize;
         // SAFETY: a live arena slot under MEMORY's mutex; scratch is distinct.
         let ours = unsafe { std::slice::from_raw_parts_mut((at + lo) as *mut u8, hi - lo) };
-        let title = &scratch[lo..hi];
+        let title = &self.canonical_scratch[lo..hi];
         let changed = if first { hi - lo } else if ours == title { 0 } else {
             ours.iter().zip(title).filter(|(a,b)| a != b).count()
         };
@@ -762,7 +765,6 @@ impl Memory {
         }
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
-        let mut canonical_scratch = Vec::new();
         for page in first..end {
             if let Some(key) = self.pages.get(&page).and_then(|h| h.canonical) {
                 if self.pages.get(&page).is_some_and(|h| h.looked == frame) { continue; }
@@ -770,9 +772,8 @@ impl Memory {
                 let needed = self.canonical.get(&key).is_none_or(|b| b.needs_capture(wrote));
                 self.stats.looked += 1;
                 if needed {
-                    canonical_scratch.resize(PAGE as usize, 0);
                     if !self.capture_arena(page, 0, PAGE as usize, false,
-                        answer.as_ref().map(|a| a.0), &mut canonical_scratch) {
+                        answer.as_ref().map(|a| a.0)) {
                         continue; // retry, even within the same frame
                     }
                 }
@@ -919,8 +920,7 @@ impl Memory {
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         self.check_canonical_mapping(page);
         if self.pages.get(&page).is_some_and(|h| h.canonical.is_some()) {
-            let mut scratch = vec![0; PAGE as usize];
-            self.capture_arena(page, from, to, whole, None, &mut scratch);
+            self.capture_arena(page, from, to, whole, None);
             return;
         }
         let Some(held) = self.pages.get(&page) else { return };
@@ -1051,7 +1051,17 @@ impl Memory {
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
         if canonical_arena_enabled() {
+            let mut pending_upload_arenas = 0usize;
+            let mut latest_upload = 0u64;
+            let mut latest_retired = 0u64;
+            for &(copy, _) in &self.arenas {
+                let (submitted, completed) = self.copies[copy].upload_progress();
+                pending_upload_arenas += usize::from(submitted > completed);
+                latest_upload = latest_upload.max(submitted);
+                latest_retired = latest_retired.max(completed);
+            }
             tracing::info!(physical_pages = self.canonical.len(),
+                pending_upload_arenas, latest_upload, latest_retired,
                 aliases = self.canonical.values().map(|b| b.refs).sum::<usize>(),
                 quarantined = self.canonical_quarantined,
                 captures = s.captures, retries = s.capture_retries, forced_bytes = s.forced_bytes,
