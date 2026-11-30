@@ -15,6 +15,8 @@ param(
     [switch]$UploadBudget,
     [switch]$LegacyInput,
     [switch]$PcControls,
+    [switch]$RemoteDesktop,
+    [switch]$Fullscreen,
     [ValidateSet('Keys','Camera','Buttons','Wheel')][string[]]$DisablePc = @(),
     [ValidateRange(0.1,10.0)][double]$MouseSensitivity = 1.0,
     [switch]$InvertMouseY,
@@ -155,6 +157,9 @@ $more.VICTORY_V22_MEMORY_METRICS = if ($MemoryMetrics) { '1' } else { '0' }
 $more.VICTORY_V22_UPLOAD_METRICS = if ($UploadMetrics) { '1' } else { '0' }
 $more.VICTORY_V22_UPLOAD_BUDGET = if ($UploadBudget) { '1' } else { '0' }
 if ($PcControls -and (-not $InputCandidate -or $LegacyInput)) { throw '-PcControls requires native -InputCandidate.' }
+if ($RemoteDesktop -and (-not $PcControls -or -not $InputCandidate -or $LegacyInput)) { throw '-RemoteDesktop requires -InputCandidate -PcControls.' }
+$more.VICTORY_REMOTE_MOUSE = $(if ($RemoteDesktop) { '1' } else { '0' })
+if ($Fullscreen) { $more.VICTORY_FULLSCREEN = '1' }
 if ($LegacyInput -and -not $InputCandidate) { throw '-LegacyInput requires -InputCandidate.' }
 if ($InputCandidate) {
     # Carry the previously requested V21 switches explicitly through the inner launcher.
@@ -166,7 +171,7 @@ if ($InputCandidate) {
     $more.VICTORY_RAW_PAD = $raw
     $more.VICTORY_RAW_INPUT_DIAGNOSTICS = $raw
     $more.VICTORY_MOUSE_CAPTURE = '1'
-    $more.VICTORY_MOUSE_WARP = '0'
+    $more.VICTORY_MOUSE_WARP = $(if ($RemoteDesktop) { '1' } else { '0' })
     foreach ($feature in @('Keys','Camera','Buttons','Wheel')) {
         $more[('VICTORY_PC_' + $feature.ToUpperInvariant())] = if ($PcControls -and $feature -notin $DisablePc) { '1' } else { '0' }
     }
