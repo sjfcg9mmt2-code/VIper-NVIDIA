@@ -39,6 +39,7 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     recovered: OnceLock<Option<HostPipeline>>,
     retry_started: AtomicBool,
+    v24_reported: AtomicU8,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -174,6 +175,7 @@ impl Pending {
             made: OnceLock::new(),
             recovered: OnceLock::new(),
             retry_started: AtomicBool::new(false),
+            v24_reported: AtomicU8::new(0),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -308,6 +310,11 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 // other host rejection. Requests are not necessarily individual draw calls.
 static V20_RETRY_ACTIVE: AtomicU64 = AtomicU64::new(0);
 
+fn v24_pipeline_diagnostics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_PSO_DIAGNOSTICS").is_some_and(|v| v == "1"))
+}
+
 fn v20_retry_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V20_PSO_RETRY").is_some_and(|v| v == "1"))
@@ -362,6 +369,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     _ => 2,
                 };
                 V20_MISSES[reason].fetch_add(1, Ordering::Relaxed);
+                // One diagnostic per pipeline and reason, not per draw.
+                if v24_pipeline_diagnostics() {
+                    let bit = 1u8 << reason;
+                    if p.v24_reported.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                        tracing::warn!(key = %p.key, reason, shaders = %hashes(p),
+                            "V24 missing pipeline: 0 pending, 1 translation, 2 host rejection");
+                    }
+                }
             }
             None
         }
