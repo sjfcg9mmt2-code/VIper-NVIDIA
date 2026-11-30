@@ -133,10 +133,18 @@ struct CanonicalArena {
     copy: usize,
     refs: usize,
     taken: u64,
+    initialized: bool,
 }
 
 impl CanonicalArena {
-    fn new(at: usize, copy: usize) -> Self { Self { at, copy, refs: 1, taken: 0 } }
+    fn new(at: usize, copy: usize) -> Self { Self { at, copy, refs: 1, taken: 0, initialized: false } }
+    fn needs_capture(&self, wrote: Option<u64>) -> bool {
+        !self.initialized || self.taken == 0 || wrote.is_none_or(|w| w > self.taken)
+    }
+    fn captured(&mut self, epoch: Option<u64>) {
+        self.initialized = true;
+        if let Some(epoch) = epoch { self.taken = self.taken.max(epoch); }
+    }
     fn attach(&mut self) { self.refs += 1; }
     fn detach(&mut self) -> bool { self.refs -= 1; self.refs == 0 }
 }
@@ -231,6 +239,9 @@ struct Stats {
     /// view, a structure named in upload memory.
     came: [u64; 4],
     micros: u64,
+    captures: u64,
+    capture_retries: u64,
+    forced_bytes: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -524,6 +535,46 @@ impl Memory {
         }
     }
 
+    // Capture into scratch first: no partial/failed read may modify the
+    // shared CPU staging or advance its upload journal. On first use the
+    // entire page is initialized before a partial builder upload can occur.
+    fn capture_arena(&mut self, page: u64, from: usize, to: usize, whole: bool,
+                     epoch: Option<u64>, scratch: &mut [u8]) -> bool {
+        let Some(held) = self.pages.get(&page) else { return false; };
+        let Some(key) = held.canonical else { return false; };
+        let Some(backing) = self.canonical.get_mut(&key) else { return false; };
+        if from >= to || to > PAGE as usize { return false; }
+        if !crate::inplace::capture_canonical_page((page * PAGE) as usize, key, scratch) {
+            self.stats.capture_retries += 1;
+            return false;
+        }
+        let first = !backing.initialized;
+        let (lo, hi) = if first { (0, PAGE as usize) } else { (from, to) };
+        let (at, copy) = (backing.at, backing.copy);
+        let shadow = &self.copies[copy];
+        let base = at - shadow.span().0 as usize;
+        // SAFETY: a live arena slot under MEMORY's mutex; scratch is distinct.
+        let ours = unsafe { std::slice::from_raw_parts_mut((at + lo) as *mut u8, hi - lo) };
+        let title = &scratch[lo..hi];
+        let changed = if first { hi - lo } else {
+            ours.iter().zip(title).filter(|(a,b)| a != b).count()
+        };
+        if changed != 0 {
+            ours.copy_from_slice(title);
+            crate::watch::wrote(at + lo, hi - lo);
+            self.stats.changed += changed as u64;
+        }
+        if first || whole {
+            shadow.resend(base + lo, base + hi);
+            self.stats.forced_bytes += (hi - lo) as u64;
+        }
+        // An epoch is a completed full-page CPU observation, not a GPU
+        // completion/version. Partial forced writes cannot advance it.
+        backing.captured(if lo == 0 && hi == PAGE as usize { epoch } else { None });
+        self.stats.captures += 1;
+        true
+    }
+
     fn check_canonical_mapping(&mut self, page: u64) {
         let Some(key) = self.pages.get(&page).and_then(|h| h.canonical) else { return; };
         if Self::physical_page(page) != Some(key) {
@@ -631,7 +682,23 @@ impl Memory {
         }
         let started = std::time::Instant::now();
         let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let mut canonical_scratch = Vec::new();
         for page in first..end {
+            if let Some(key) = self.pages.get(&page).and_then(|h| h.canonical) {
+                if self.pages.get(&page).is_some_and(|h| h.looked == frame) { continue; }
+                let wrote = answer.as_ref().map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
+                let needed = self.canonical.get(&key).is_none_or(|b| b.needs_capture(wrote));
+                self.stats.looked += 1;
+                if needed {
+                    canonical_scratch.resize(PAGE as usize, 0);
+                    if !self.capture_arena(page, 0, PAGE as usize, false,
+                        answer.as_ref().map(|a| a.0), &mut canonical_scratch) {
+                        continue; // retry, even within the same frame
+                    }
+                }
+                if let Some(held) = self.pages.get_mut(&page) { held.looked = frame; }
+                continue;
+            }
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
             };
@@ -644,17 +711,13 @@ impl Memory {
                 .as_ref()
                 .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
             let now = answer.as_ref().map_or(1, |a| a.0);
-            // A second alias must never resend a whole page solely because
-            // this virtual address is new. Use the canonical upload version.
-            let shared = held.canonical.and_then(|key| self.canonical.get_mut(&key));
-            let taken = shared.as_ref().map_or(held.taken, |b| b.taken);
+            let taken = held.taken;
             let stale = taken == 0 || wrote.is_none_or(|w| w > taken);
             if !stale {
                 continue;
             }
             let never = taken == 0;
-            held.taken = if held.canonical.is_some() { now.max(taken).max(1) } else { now.max(1) };
-            if let Some(shared) = shared { shared.taken = held.taken; }
+            held.taken = now.max(1);
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
@@ -768,6 +831,11 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         self.check_canonical_mapping(page);
+        if self.pages.get(&page).is_some_and(|h| h.canonical.is_some()) {
+            let mut scratch = vec![0; PAGE as usize];
+            self.capture_arena(page, from, to, whole, None, &mut scratch);
+            return;
+        }
         let Some(held) = self.pages.get(&page) else { return };
         let shadow = &self.copies[held.copy];
         let base = held.at - shadow.span().0 as usize;
@@ -899,6 +967,7 @@ impl Memory {
             tracing::info!(physical_pages = self.canonical.len(),
                 aliases = self.canonical.values().map(|b| b.refs).sum::<usize>(),
                 quarantined = self.canonical_quarantined,
+                captures = s.captures, retries = s.capture_retries, forced_bytes = s.forced_bytes,
                 "V24 writable canonical arena");
         }
         tracing::info!(
@@ -1451,7 +1520,7 @@ mod v24_canonical_arena_tests {
     #[test]
     fn v24_canonical_arena_alias_lifetime_and_version() {
         let mut backing = CanonicalArena::new(0x10000, 2);
-        backing.taken = 17;
+        backing.captured(Some(17));
         backing.attach();
         assert_eq!((backing.refs, backing.taken, backing.at, backing.copy), (2, 17, 0x10000, 2));
         assert!(!backing.detach());
@@ -1465,6 +1534,23 @@ mod v24_canonical_arena_tests {
         old.taken = 90;
         let new = CanonicalArena::new(0x20000, 2);
         assert_eq!(new.taken, 0);
+        assert!(!new.initialized);
         assert_ne!(old.at, new.at);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn v24_canonical_capture_epoch_is_not_initialization_or_gpu_completion() {
+    let mut backing = CanonicalArena::new(0, 0);
+    assert!(backing.needs_capture(Some(0)));
+    backing.captured(None);
+    assert!(backing.initialized);
+    assert!(backing.needs_capture(Some(0)));
+    backing.captured(Some(12));
+    assert!(!backing.needs_capture(Some(12)));
+    assert!(backing.needs_capture(Some(13)));
+    assert!(backing.needs_capture(None));
+    backing.captured(Some(9));
+    assert_eq!(backing.taken, 12);
 }
