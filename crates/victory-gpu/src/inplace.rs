@@ -356,6 +356,20 @@ impl Views {
         self.sections.retain(|s| s.0 != section);
     }
 
+    fn register_section(&mut self, section: usize, bytes: u64, committed: bool) {
+        // Views can be reported before section metadata. Preserve their
+        // physical identity on the first explicit registration. A repeated
+        // explicit registration denotes a new lifetime (recycled handle).
+        let registered = self.sections.iter().any(|s| s.0 == section);
+        let has_views = self.views.values().any(|&(_, handle, _)| handle == section);
+        if registered || !has_views {
+            self.forget_section(section);
+            self.whole.retain(|w| w.0 != section);
+        }
+        self.generation(section);
+        self.sections.push((section, bytes, committed));
+    }
+
     fn map_view(&mut self, at: usize, len: usize, section: usize, offset: u64) {
         if len == 0 { return; }
         // Runtime normally reports unmapping first. A repeated notification
@@ -384,12 +398,7 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
-    v.forget_section(section);
-    v.generation(section);
-    // A handle's number given out again: the view was of the section that
-    // had it before (it stays mapped: someone may be writing through it).
-    v.whole.retain(|w| w.0 != section);
-    v.sections.push((section, bytes, committed));
+    v.register_section(section, bytes, committed);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -1818,4 +1827,24 @@ fn v24_mapping_epoch_changes_on_effective_view_lifetime_changes() {
     v.forget_section(17);
     v.map_view(K64, K64, 17, 0);
     assert_ne!(canonical_page_in(&v, K64), Some(key));
+}
+
+#[cfg(test)]
+#[test]
+fn v24_late_section_registration_preserves_existing_aliases() {
+    let mut v = Views::new();
+    v.map_view(K64, K64, 17, 0);
+    v.map_view(2*K64, K64, 17, 0);
+    let key = v.key(17,0).unwrap();
+    let epoch = v.mapping_epoch;
+    v.register_section(17, K64 as u64, true);
+    assert_eq!(v.key(17,0), Some(key));
+    assert_eq!(v.pages[&key], vec![K64,2*K64]);
+    assert_eq!(v.pages_twice,1);
+    assert_eq!(v.mapping_epoch,epoch);
+    v.register_section(17, K64 as u64, true);
+    assert_ne!(v.key(17,0), Some(key));
+    assert!(!v.pages.contains_key(&key));
+    assert!(v.views.is_empty());
+    assert_eq!(v.pages_twice,0);
 }
