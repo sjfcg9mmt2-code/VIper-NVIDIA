@@ -152,6 +152,7 @@ impl CanonicalArena {
 /// A page of title memory in an arena.
 struct Held {
     canonical: Option<PhysicalPage>,
+    lifetime: u64,
     /// Where in the arena's memory, and the arena's place in `copies`.
     at: usize,
     copy: usize,
@@ -173,6 +174,8 @@ struct Packed {
     len: u64,
     /// Its first two dwords in title memory.
     header: u64,
+    /// Exact virtual page lifetimes this packed structure acquired.
+    owned: Vec<(u64, u64)>,
 }
 
 struct Memory {
@@ -191,6 +194,7 @@ struct Memory {
     /// Slots no longer mapped by any alias; never recycle them into another
     /// physical lifetime while recorded lists may still name this directory.
     canonical_quarantined: usize,
+    next_page_lifetime: u64,
     /// Their numbers in the order they came, and where the sweep is.
     order: Vec<u64>,
     sweep: usize,
@@ -282,6 +286,7 @@ impl Memory {
             pages: HashMap::new(),
             canonical: HashMap::new(),
             canonical_quarantined: 0,
+            next_page_lifetime: 0,
             order: Vec::new(),
             sweep: 0,
             windows: 0,
@@ -492,12 +497,19 @@ impl Memory {
         crate::inplace::canonical_page(at)
     }
 
+    fn page_lifetime(&mut self) -> u64 {
+        if !canonical_arena_enabled() { return 0; }
+        self.next_page_lifetime = self.next_page_lifetime.checked_add(1).expect("arena page lifetime exhausted");
+        self.next_page_lifetime
+    }
+
     fn attach_canonical(&mut self, page: u64) -> bool {
         let Some(key) = Self::physical_page(page) else { return false; };
         let Some(backing) = self.canonical.get_mut(&key) else { return false; };
         backing.attach();
         let (at, copy, taken) = (backing.at, backing.copy, backing.taken);
-        self.pages.insert(page, Held { canonical: Some(key), at, copy, taken, looked: u64::MAX,
+        let lifetime = self.page_lifetime();
+        self.pages.insert(page, Held { canonical: Some(key), lifetime, at, copy, taken, looked: u64::MAX,
             born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
@@ -515,7 +527,8 @@ impl Memory {
         if let Some(key) = canonical {
             self.canonical.insert(key, CanonicalArena::new(at, copy));
         }
-        self.pages.insert(page, Held { canonical, at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        let lifetime = self.page_lifetime();
+        self.pages.insert(page, Held { canonical, lifetime, at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
@@ -556,7 +569,7 @@ impl Memory {
         // SAFETY: a live arena slot under MEMORY's mutex; scratch is distinct.
         let ours = unsafe { std::slice::from_raw_parts_mut((at + lo) as *mut u8, hi - lo) };
         let title = &scratch[lo..hi];
-        let changed = if first { hi - lo } else {
+        let changed = if first { hi - lo } else if ours == title { 0 } else {
             ours.iter().zip(title).filter(|(a,b)| a != b).count()
         };
         if changed != 0 {
@@ -586,8 +599,14 @@ impl Memory {
     /// given back.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
-        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+        let owned: Vec<(u64, u64)> = if canonical_arena_enabled() {
+            packed.owned
+        } else {
+            (address / PAGE..=(address + packed.len - 1) / PAGE).map(|page| (page, 0)).collect()
+        };
+        for (page, lifetime) in owned {
             let Some(held) = self.pages.get_mut(&page) else { continue };
+            if canonical_arena_enabled() && held.lifetime != lifetime { continue; }
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
                 self.release_page(page);
@@ -596,10 +615,18 @@ impl Memory {
         self.stats.gone += 1;
     }
 
+    fn packed_lifetimes_current(&self, address: u64) -> bool {
+        if !canonical_arena_enabled() { return true; }
+        self.packed.get(&address).is_some_and(|packed| packed.owned.iter().all(|&(page, lifetime)| {
+            self.pages.get(&page).is_some_and(|h| h.lifetime == lifetime &&
+                h.canonical.is_none_or(|key| Self::physical_page(page) == Some(key)))
+        }))
+    }
+
     /// Whether the packed structure at `address` is still in title memory.
     fn there(&self, address: u64) -> bool {
         let mut header = [0u8; 8];
-        crate::texture::committed(address as *const u8, 8) && {
+        self.packed_lifetimes_current(address) && crate::texture::committed(address as *const u8, 8) && {
             crate::host::copy_mapped(header.as_mut_ptr(), address as *const u8, 8, false);
             self.packed.get(&address).is_some_and(|p| p.header == u64::from_le_bytes(header))
         }
@@ -767,6 +794,9 @@ impl Memory {
             }
             return;
         };
+        if self.packed.contains_key(&address) && !self.packed_lifetimes_current(address) {
+            self.gone(address);
+        }
         if let Some(known) = self.packed.get_mut(&address) {
             let soon = known.frame + AGAIN >= self.frame;
             known.frame = self.frame;
@@ -779,9 +809,10 @@ impl Memory {
         }
         let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
-            self.packed.insert(address, Packed { frame: self.frame, len, header });
+            self.packed.insert(address, Packed { frame: self.frame, len, header, owned: Vec::new() });
             self.packed_order.push(address);
             for page in page..=last {
+                self.check_canonical_mapping(page);
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
                     continue;
@@ -789,6 +820,9 @@ impl Memory {
                 if let Some(held) = self.pages.get_mut(&page) {
                     held.owners += 1;
                     held.theirs |= new;
+                    if canonical_arena_enabled() {
+                        self.packed.get_mut(&address).unwrap().owned.push((page, held.lifetime));
+                    }
                 }
             }
             self.stats.packed_bytes += len;
