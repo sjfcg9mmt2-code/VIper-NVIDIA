@@ -553,6 +553,24 @@ pub(crate) fn canonical_page(at: usize) -> Option<(u64, u64)> {
     v.key(section, offset)
 }
 
+/// Capture a complete canonical page only while its mapping is stable.
+/// Do not materialize a lazy view or invoke a faulting memcpy while holding
+/// the mapping read lock. A busy/remapped/unreadable page is retried later.
+pub(crate) fn capture_canonical_page(at: usize, expected: (u64, u64), dst: &mut [u8]) -> bool {
+    if dst.len() != K64 { return false; }
+    let Some(_mapping) = crate::watch::title_memory_reading_now() else { return false; };
+    if canonical_page(at) != Some(expected) { return false; }
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0;
+    // SAFETY: dst holds exactly K64 writable bytes. RPM checks the source
+    // and the runtime cannot change its mapping during this call.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, dst.as_mut_ptr().cast(), dst.len(), &mut read)
+    };
+    ok != 0 && read == dst.len()
+}
+
 /// Identity of a contiguous aliased physical byte range, while the current
 /// mapping is registered. Consumers must not infer ownership from this key:
 /// it describes location and lifetime, not the bytes' version or readiness.
