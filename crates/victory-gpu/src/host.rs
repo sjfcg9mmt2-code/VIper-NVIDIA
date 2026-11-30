@@ -2405,6 +2405,8 @@ impl CardPlan {
 // Cumulative counters: retain outstanding bytes across frame-log windows.
 static V24_UPLOAD_ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static V24_UPLOAD_RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static V24_WRITERS_ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static V24_WRITERS_RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct CardPlan {
     ranges: Vec<CardRange>,
@@ -2426,6 +2428,7 @@ struct CardPlan {
     /// Actual CPU-to-card upload ranges in this plan; held until retirement.
     uploads: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
     upload_number: u64,
+    writers: Vec<std::sync::Arc<crate::shadow::Shadow>>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4243,6 +4246,10 @@ fn late_line(frames: f64) {
         tracing::info!(issued_bytes = issued, retired_bytes = retired,
             outstanding_bytes = issued.saturating_sub(retired),
             "V24 GPU upload retirement (cumulative logical transfer bytes)");
+        let writer_retired = V24_WRITERS_RETIRED.load(Ordering::Relaxed);
+        let writer_issued = V24_WRITERS_ISSUED.load(Ordering::Relaxed);
+        tracing::info!(writer_issued, writer_retired, outstanding = writer_issued.saturating_sub(writer_retired),
+            "V24 declared card writer plans (not actual changed-byte versions)");
     }
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
@@ -5020,6 +5027,7 @@ impl Host {
             sends: own.map(send::Own::memory),
             uploads,
             upload_number,
+            writers: Vec::new(),
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5069,6 +5077,16 @@ impl Host {
                 });
                 at += span.pieces;
             }
+        }
+        if crate::toggled!("VICTORY_V24_UMCL_TELEMETRY") {
+            let mut seen = std::collections::HashSet::new();
+            for range in plan.ranges.iter().filter(|r| !r.picked) {
+                if seen.insert(range.shadow.id()) {
+                    range.shadow.writer_submitted(upload_number);
+                    plan.writers.push(range.shadow.clone());
+                }
+            }
+            V24_WRITERS_ISSUED.fetch_add(plan.writers.len() as u64, Ordering::Relaxed);
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
@@ -5139,6 +5157,10 @@ impl Host {
     fn card_done(&self, plan: CardPlan) {
         // card_done follows the graphics completion and readback path.
         // This records only upload retirement, never shader data currency.
+        for shadow in &plan.writers {
+            shadow.writer_retired(plan.upload_number);
+        }
+        V24_WRITERS_RETIRED.fetch_add(plan.writers.len() as u64, Ordering::Relaxed);
         for (shadow, bytes) in &plan.uploads {
             shadow.upload_completed(plan.upload_number);
             V24_UPLOAD_RETIRED.fetch_add(*bytes, Ordering::Relaxed);
