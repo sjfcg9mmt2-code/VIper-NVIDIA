@@ -454,6 +454,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut copies = Vec::with_capacity(dirty.len());
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut aliases = canonical_snapshot_enabled().then(SnapshotAliases::new);
+    let planned = crate::toggled!("VICTORY_V24_DIRTY_PLAN");
+    // Work destinations remain relative until allocation succeeds.
+    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for (shadow, ranges) in dirty {
         let mut runs = Vec::new();
         let from = shadow.card_data() as usize;
@@ -479,7 +482,20 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 at += (n as u64).next_multiple_of(16);
             }
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        let words: usize = if planned {
+            // Classify pair chunks once and retain their prefix offsets.
+            let mut words = 0;
+            for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+                let n = chunk.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum::<usize>();
+                if n != 0 {
+                    work.push((from, chunk, at as usize + words * 8));
+                    words += n;
+                }
+            }
+            words
+        } else {
+            ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum()
+        };
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
@@ -496,7 +512,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             tracing::info!(saved = aliases.saved, total, "V24 canonical immutable snapshot bytes reused");
         }
     }
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    if planned {
+        for (_, _, to) in &mut work { *to += memory.data; }
+    } else {
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         // (80,000 runs of some words a frame: in pieces of work.)
@@ -508,6 +526,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 to += words * 8;
             }
         }
+    }
     }
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
