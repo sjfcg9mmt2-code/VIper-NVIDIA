@@ -2402,6 +2402,10 @@ impl CardPlan {
 }
 
 /// What a submission does for copies in the card's memory.
+// Cumulative counters: retain outstanding bytes across frame-log windows.
+static V24_UPLOAD_ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static V24_UPLOAD_RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct CardPlan {
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
@@ -4233,6 +4237,13 @@ fn late_line(frames: f64) {
     v117_log(frames);
     v118_log(frames);
     v119_log(frames);
+    if crate::toggled!("VICTORY_V24_UMCL_TELEMETRY") {
+        let retired = V24_UPLOAD_RETIRED.load(Ordering::Relaxed);
+        let issued = V24_UPLOAD_ISSUED.load(Ordering::Relaxed);
+        tracing::info!(issued_bytes = issued, retired_bytes = retired,
+            outstanding_bytes = issued.saturating_sub(retired),
+            "V24 GPU upload retirement (cumulative logical transfer bytes)");
+    }
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
     crate::sampler::v11_log(frames);
@@ -4995,6 +5006,7 @@ impl Host {
                 let bytes: u64 = ranges.iter().map(|&(a,b)| (b-a) as u64).sum();
                 if bytes == 0 { return None; }
                 shadow.upload_submitted(upload_number);
+                V24_UPLOAD_ISSUED.fetch_add(bytes, Ordering::Relaxed);
                 Some((shadow.clone(), bytes))
             }).collect()
         } else { Vec::new() };
@@ -5127,8 +5139,9 @@ impl Host {
     fn card_done(&self, plan: CardPlan) {
         // card_done follows the graphics completion and readback path.
         // This records only upload retirement, never shader data currency.
-        for (shadow, _) in &plan.uploads {
+        for (shadow, bytes) in &plan.uploads {
             shadow.upload_completed(plan.upload_number);
+            V24_UPLOAD_RETIRED.fetch_add(*bytes, Ordering::Relaxed);
         }
         if let Some(looks) = plan.looks {
             looks.read();
