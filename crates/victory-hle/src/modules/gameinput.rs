@@ -31,6 +31,11 @@ mod raw_input;
 #[cfg(windows)]
 pub(super) fn clear_raw_focus() { raw_input::clear_focus(); }
 
+#[cfg(windows)]
+pub(super) fn remote_mouse_message(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wp: usize) {
+    raw_input::remote_mouse_message(hwnd, message, wp);
+}
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
