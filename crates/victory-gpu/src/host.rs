@@ -2849,10 +2849,33 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
 fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+    wanted_pieces(flags.iter().copied())
+}
+
+// Do not allocate one flag tuple per clean page: retain only wanted
+// identities. Sorting/dedup preserves the original cross-range union.
+fn wanted_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    let mut pieces: Vec<(usize, u32)> = flags.filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
+}
+
+#[cfg(test)]
+#[test]
+fn v24_sparse_readback_selection_matches_reference_under_overlap() {
+    let mut state = 5u32;
+    for count in [0, 1, 64, 4096, 16384] {
+        let mut flags = Vec::new();
+        for i in 0..count {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            flags.push((i % 5, (state % 2048) as u32, state % 17 == 0));
+        }
+        let mut reference: Vec<_> = flags.iter().filter(|f| f.2).map(|f| (f.0,f.1)).collect();
+        reference.sort_unstable();
+        reference.dedup();
+        assert_eq!(wanted_pieces(flags.into_iter()), reference);
+    }
 }
 
 #[cfg(test)]
@@ -5374,7 +5397,7 @@ impl Host {
             for &(plan, behind) in plans {
                 plan.observe_piece_changes(differs);
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
+                let flags = plan
                     .ranges
                     .iter()
                     .filter(|r| !r.picked)
@@ -5384,9 +5407,12 @@ impl Host {
                             let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
                             (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
                         })
-                    })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                    });
+                let fetched = if crate::toggled!("VICTORY_V24_READBACK_PLAN") {
+                    wanted_pieces(flags)
+                } else {
+                    flagged_pieces(&flags.collect::<Vec<_>>())
+                };
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
