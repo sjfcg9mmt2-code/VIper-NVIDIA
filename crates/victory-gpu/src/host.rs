@@ -387,7 +387,18 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    let normal = ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram());
+    static V24: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *V24.get_or_init(|| std::env::var_os("VICTORY_V24_MEMORY_PRESSURE").is_some_and(|v| v == "1"));
+    v24_idle_for(normal, effective, enabled)
+}
+
+fn v24_idle_for(normal: u64, headroom: Option<u64>, enabled: bool) -> u64 {
+    // Only accelerate existing idle sweeps at severe pressure. All resource
+    // reference, frame age, retirement and fence checks remain at the callers.
+    if enabled && headroom.is_some_and(|n| n < 1536 << 20) {
+        normal.min(1000)
+    } else { normal }
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
@@ -12055,3 +12066,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(test)]
+mod v24_memory_tests {
+    use super::v24_idle_for;
+    #[test]
+    fn severe_pressure_shortens_only_existing_idle_age() {
+        assert_eq!(v24_idle_for(2000, Some(1024 << 20), true), 1000);
+        assert_eq!(v24_idle_for(2000, Some(1536 << 20), true), 2000);
+        assert_eq!(v24_idle_for(2000, None, true), 2000);
+        assert_eq!(v24_idle_for(2000, Some(1024 << 20), false), 2000);
+        assert_eq!(v24_idle_for(500, Some(1024 << 20), true), 500);
+    }
+}
