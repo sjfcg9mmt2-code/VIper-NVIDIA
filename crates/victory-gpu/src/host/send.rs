@@ -374,6 +374,55 @@ fn v21_upload_chunks_preserve_every_byte_and_boundary() {
     }
 }
 
+// Only reuse immutable bulk snapshot bytes. Two shadows of the same guest
+// page can hold different versions, so physical identity alone is never
+// sufficient. Keep writable shadow resources and every GPU copy separate.
+const CANONICAL_COMPARE_BUDGET: usize = 8 << 20;
+const CANONICAL_LOOKUPS: usize = 128;
+
+fn canonical_snapshot_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_CANONICAL_SNAPSHOT").is_some_and(|v| v == "1"))
+}
+
+type CanonicalKey = (u64, u64, usize);
+struct SnapshotAliases {
+    candidates: std::collections::BTreeMap<CanonicalKey, (usize, u64)>,
+    lookups: usize,
+    remaining: usize,
+    saved: u64,
+}
+
+impl SnapshotAliases {
+    fn new() -> Self {
+        Self { candidates: Default::default(), lookups: CANONICAL_LOOKUPS,
+            remaining: CANONICAL_COMPARE_BUDGET, saved: 0 }
+    }
+
+    // SAFETY: both source ranges are initialized and held stable for the
+    // same duration as the ordinary snapshot preparation copies.
+    unsafe fn reuse(&mut self, key: CanonicalKey, source: usize, next: u64) -> Option<u64> {
+        let n = key.2;
+        if let Some(&(old, offset)) = self.candidates.get(&key) {
+            if n > self.remaining { return None; }
+            self.remaining -= n;
+            let equal = unsafe {
+                std::slice::from_raw_parts(old as *const u8, n)
+                    == std::slice::from_raw_parts(source as *const u8, n)
+            };
+            if equal {
+                self.saved += n as u64;
+                return Some(offset);
+            }
+        } else {
+            self.candidates.insert(key, (source, next));
+        }
+        None
+    }
+}
+
+
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -383,11 +432,32 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut aliases = canonical_snapshot_enabled().then(SnapshotAliases::new);
+    for (shadow, ranges) in dirty {
         let mut runs = Vec::new();
+        let from = shadow.card_data() as usize;
+        let (start, _) = shadow.span();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
+            let n = b - a;
+            let source = from + a;
+            let reused = aliases.as_mut().and_then(|aliases| {
+                if n < 64 << 10 || n > CANONICAL_COMPARE_BUDGET
+                    || aliases.lookups == 0 || aliases.remaining < n { return None; }
+                aliases.lookups -= 1;
+                let guest = usize::try_from(start.checked_add(a as u64)?).ok()?;
+                let key = crate::inplace::canonical_alias_range(guest, n)?;
+                // SAFETY: this is the same stable CPU side that the ordinary
+                // moves read before submission. No new access to title memory.
+                unsafe { aliases.reuse(key, source, at) }
+            });
+            if let Some(offset) = reused {
+                runs.push((a, offset, n));
+            } else {
+                runs.push((a, at, n));
+                moves.push((source, at as usize, n));
+                at += (n as u64).next_multiple_of(16);
+            }
         }
         let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
         copies.push(Copy { runs, pairs: (at, words as u32) });
@@ -397,11 +467,18 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let mut memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+    // Only unique destinations enter the parallel copier.
+    for (_, to, _) in &mut moves { *to += memory.data; }
+    if let Some(aliases) = aliases.filter(|a| a.saved != 0) {
+        static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let total = SAVED.fetch_add(aliases.saved, Ordering::Relaxed) + aliases.saved;
+        if total == aliases.saved || (total >> 26) != ((total - aliases.saved) >> 26) {
+            tracing::info!(saved = aliases.saved, total, "V24 canonical immutable snapshot bytes reused");
+        }
+    }
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
@@ -451,7 +528,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         crate::land::each_under(work.len(), &one);
     }
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[1].fetch_add(copies.iter().map(|c| c.runs.len() as u64).sum(), Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     if !combined { crate::shadow::copy_all(moves); }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -578,4 +655,23 @@ fn v24_migration_capacity_boundaries() {
     assert_eq!(migration_capacity(128 << 20), Some(128 << 20));
     assert_eq!(migration_capacity((128 << 20) + 1), None);
     assert_eq!(migration_capacity(u64::MAX), None);
+}
+
+
+#[test]
+fn v24_canonical_snapshot_reuses_only_equal_versions() {
+    let a = vec![7u8; 64 << 10];
+    let b = a.clone();
+    let c = vec![8u8; a.len()];
+    let key = (1, 0, a.len());
+    let mut aliases = SnapshotAliases::new();
+    unsafe {
+        assert_eq!(aliases.reuse(key, a.as_ptr() as usize, 0), None);
+        assert_eq!(aliases.reuse(key, b.as_ptr() as usize, 65536), Some(0));
+        assert_eq!(aliases.reuse(key, c.as_ptr() as usize, 65536), None);
+        assert_eq!(aliases.reuse((2, 0, a.len()), b.as_ptr() as usize, 65536), None);
+        aliases.remaining = 0;
+        assert_eq!(aliases.reuse(key, b.as_ptr() as usize, 65536), None);
+    }
+    assert_eq!(aliases.saved, a.len() as u64);
 }
