@@ -2854,6 +2854,7 @@ struct Sent {
 /// what is to be done once it has run.
 struct Flight {
     number: u64,
+    physical_writes: Vec<crate::inplace::PhysicalSpan>,
     /// The value signalled on the host's fence behind it.
     fence: u64,
     lists: Vec<crate::list::Detached>,
@@ -2879,6 +2880,8 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// Generation-scoped writes, retained until their flights land.
+    physical_writes: Vec<crate::inplace::PhysicalSpan>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -2907,6 +2910,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    physical_writes: Vec::new(),
     lists: 0,
     target: 0,
     settling: false,
@@ -2976,6 +2980,50 @@ fn flying() -> bool {
     let line = line();
     // (With the relay: also while flights are being landed.)
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
+}
+
+fn canonical_ownership() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_CANONICAL_OWNERSHIP").is_some_and(|v| v == "1"))
+}
+
+fn canonical_writes(sent: &Sent) -> Vec<crate::inplace::PhysicalSpan> {
+    if !canonical_ownership() { return Vec::new(); }
+    let mut ranges = Vec::new();
+    join_ranges(&mut ranges, sent.back.iter().flat_map(|(_, r)| r.iter().copied())
+        .chain(sent.texture_back_ranges.iter().copied())
+        .chain(sent.writes.iter().map(|(at, _, len)| (*at, at.saturating_add(*len)))));
+    crate::inplace::physical_spans(&ranges)
+}
+
+// The old dependency machinery knows virtual addresses and per-Shadow
+// ownership. A different view of the same physical bytes needs the old
+// writer to land before the CPU prepares that view's next GPU copy.
+fn canonical_blocked(runs: &[&HostList]) -> bool {
+    if !canonical_ownership() { return false; }
+    let writes = line().physical_writes.clone();
+    if writes.is_empty() { return false; }
+    let mut ranges = Vec::new();
+    let mut add = |at: usize, len: usize| {
+        if len != 0 { ranges.push((at, at.saturating_add(len))); }
+    };
+    for list in runs {
+        for step in &list.deferred().copies {
+            match step {
+                Step::Refresh(_, at, len) | Step::GpuWrite(_, at, len) => add(*at, *len),
+                Step::Copy(dst, src, len) => { add(*dst, *len); add(*src, *len); }
+                Step::Fill(_, src, len, _) => add(*src, *len),
+                Step::Texture(staging) => { let (at, len) = staging.memory(); add(at, len); }
+                Step::Plane((at, len), _) => add(*at, *len),
+                Step::Host(_, (from, to)) => add(*from, to.saturating_sub(*from)),
+                Step::Placed(p) => { add(p.src, p.len); add(p.dst, p.len); }
+                Step::Run(_) => return true,
+            }
+        }
+    }
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, ranges);
+    crate::inplace::physical_conflict(&writes, &joined)
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -5547,6 +5595,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                physical_writes,
                 lists,
                 settling,
                 poke,
@@ -5560,6 +5609,7 @@ impl Host {
             landing.clear();
             // What is still in the air, from the flights that are.
             written.clear();
+            physical_writes.clear();
             *lists = 0;
             let mut ranges = Vec::new();
             for item in items.iter() {
@@ -5567,6 +5617,7 @@ impl Host {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
+                    physical_writes.extend(flight.physical_writes.iter().copied());
                 }
             }
             join_ranges(written, ranges);
@@ -5781,9 +5832,11 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let physical = canonical_writes(&sent);
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, physical_writes, lists: flying, target, .. } = &mut *line;
+            physical_writes.extend(physical.iter().copied());
             join_ranges(
                 written,
                 sent.back
@@ -5795,6 +5848,7 @@ impl Host {
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number: sent.number,
+                physical_writes: physical,
                 fence: *target,
                 lists,
                 order,
@@ -5837,9 +5891,11 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let physical = canonical_writes(&sent);
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, physical_writes, lists: flying, target, .. } = &mut *line;
+            physical_writes.extend(physical.iter().copied());
             join_ranges(
                 written,
                 sent.back
@@ -5851,6 +5907,7 @@ impl Host {
             *target = *submitted;
             items.push(Late::Run(Flight {
                 number,
+                physical_writes: physical,
                 fence: *target,
                 lists: Vec::new(),
                 order: Vec::new(),
@@ -5906,6 +5963,7 @@ impl Host {
                 }
                 line.settling = true;
                 line.written.clear();
+                line.physical_writes.clear();
                 line.lists = 0;
                 std::mem::take(&mut line.line)
             };
@@ -6143,10 +6201,21 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
+        // Resolve cross-view conflicts before card_steps builds its plan,
+        // and before heap/write-watch snapshots are consumed.
+        let canonical_wait = late && canonical_blocked(runs);
+        if canonical_wait {
+            static WAITS: AtomicU64 = AtomicU64::new(0);
+            let count = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                tracing::info!(count, "V24 canonical ownership: waiting for physical alias writer");
+            }
+            self.settle(&mut submitted, WHY_STALE);
+        }
         let own = if late { self.card_steps(runs) } else { None };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
-        let mut waited_for_flights = false;
+        let mut waited_for_flights = canonical_wait;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
