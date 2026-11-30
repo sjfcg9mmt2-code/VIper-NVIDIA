@@ -48,6 +48,8 @@ impl UploadProgress {
 
 pub(crate) struct Shadow {
     upload_progress: UploadProgress,
+    // Declared shader-write plans, not a byte-level modification proof.
+    writer_progress: UploadProgress,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -3729,6 +3731,7 @@ impl Shadow {
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
             upload_progress: UploadProgress::default(),
+            writer_progress: UploadProgress::default(),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -4973,6 +4976,18 @@ impl Shadow {
 
     pub(crate) fn upload_progress(&self) -> (u64, u64) {
         self.upload_progress.observe()
+    }
+
+    pub(crate) fn writer_submitted(&self, number: u64) {
+        self.writer_progress.submit(number);
+    }
+
+    pub(crate) fn writer_retired(&self, number: u64) {
+        self.writer_progress.complete(number);
+    }
+
+    pub(crate) fn writer_progress(&self) -> (u64, u64) {
+        self.writer_progress.observe()
     }
 
     pub(crate) fn carded(&self) -> bool {
@@ -6587,4 +6602,21 @@ fn v24_upload_progress_distinguishes_submitted_and_retired_transfers() {
     p.complete(7);
     p.complete(3);
     assert_eq!(p.observe(), (7, 7));
+}
+
+#[cfg(test)]
+#[test]
+fn v24_writer_retirement_does_not_complete_newer_writer_or_upload() {
+    let uploads = UploadProgress::default();
+    let writers = UploadProgress::default();
+    uploads.submit(10);
+    writers.submit(11);
+    writers.submit(12);
+    writers.complete(11);
+    assert_eq!(writers.observe(), (12, 11));
+    assert_eq!(uploads.observe(), (10, 0));
+    uploads.complete(10);
+    assert_eq!(writers.observe(), (12, 11));
+    writers.complete(12);
+    assert_eq!(writers.observe(), (12, 12));
 }
