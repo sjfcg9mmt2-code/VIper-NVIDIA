@@ -92,6 +92,20 @@ fn upload_metrics() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_V22_UPLOAD_METRICS").is_some_and(|v| v == "1"))
 }
 
+fn v24_streaming() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_STREAMING").is_some_and(|v| v == "1"))
+}
+
+// Increase speculative throughput only while physical and commit headroom
+// are healthy. Preserve the old limit under pressure or unknown headroom.
+fn ahead_limit(limited: bool, headroom: Option<u64>, pressure: bool, enabled: bool) -> u64 {
+    let old = if limited { 32 << 20 } else { MOST };
+    if enabled && limited && !pressure && headroom.is_some_and(|n| n >= 6 << 30) {
+        64 << 20
+    } else { old }
+}
+
 fn strict_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_V22_UPLOAD_BUDGET").is_some_and(|v| v == "1"))
@@ -144,7 +158,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = ahead_limit(crate::residency::limited_host_ram(), crate::residency::headroom(),
+        crate::residency::pressured(), v24_streaming() && strict_budget());
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -441,6 +456,16 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v24_ahead_limit_respects_headroom_and_rollback() {
+        assert_eq!(ahead_limit(true, Some(6 << 30), false, true), 64 << 20);
+        assert_eq!(ahead_limit(true, Some((6 << 30)-1), false, true), 32 << 20);
+        assert_eq!(ahead_limit(true, Some(8 << 30), true, true), 32 << 20);
+        assert_eq!(ahead_limit(true, None, false, true), 32 << 20);
+        assert_eq!(ahead_limit(true, Some(8 << 30), false, false), 32 << 20);
+        assert_eq!(ahead_limit(false, Some(8 << 30), false, true), MOST);
+    }
 
     #[test]
     fn v22_upload_budget_boundaries() {
