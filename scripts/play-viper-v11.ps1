@@ -4,7 +4,7 @@ param(
     [ValidateSet('baseline','retire','geometry','repair','all','v113','v114','v115','v116','v117','v118','v119')][string]$Stage = 'geometry',
     [ValidateSet('0','1')][string]$Umcl = '0',
     [switch]$V24,
-    [ValidateSet('Lighting','PipelineRetry','PipelineDiagnostics','UmclTelemetry','Streaming','MemoryPressure','Temporal')][string[]]$DisableV24 = @(),
+    [ValidateSet('Lighting','PipelineRetry','PipelineDiagnostics','UmclTelemetry','Streaming','MemoryPressure','Temporal','AsyncMigration')][string[]]$DisableV24 = @(),
     [switch]$InputCandidate,
     [switch]$WorldStreaming,
     [switch]$StorageMetrics,
@@ -136,6 +136,7 @@ if ($V24) {
     $more.VICTORY_V24_STREAMING = $(if ('Streaming' -notin $DisableV24) { '1' } else { '0' })
     $more.VICTORY_V24_MEMORY_PRESSURE = $(if ('MemoryPressure' -notin $DisableV24) { '1' } else { '0' })
     $more.VICTORY_V24_TEMPORAL = $(if ('Temporal' -notin $DisableV24) { '1' } else { '0' })
+    $more.VICTORY_V24_ASYNC_MIGRATION = $(if ('AsyncMigration' -notin $DisableV24) { '1' } else { '0' })
 }
 
 $more.VICTORY_LOG = 'info'
