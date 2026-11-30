@@ -1206,6 +1206,19 @@ pub(crate) fn submitted(id: u64) {
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Whether it recorded anything.
+fn v24_temporal_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_TEMPORAL").is_some_and(|v| v == "1"))
+}
+
+fn v24_optional_input_missing(index: usize) {
+    static MISSES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    let n = MISSES[index].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(index, count = n, "V24 DLSS optional input unavailable; using SDK fallback");
+    }
+}
+
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
     let camera = up.camera;
@@ -1220,7 +1233,8 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     if camera.flags & plan::FFX_AUTO_EXPOSURE != 0 { crate::host::v114_count(9, 1); }
     if up.resources[REACTIVE].0.is_null() { crate::host::v114_count(10, 1); }
     if !up.resources[5].0.is_null() { crate::host::v114_count(11, 1); }
-    let pre_exposure = if crate::host::v114_enabled("temporal")
+    let v24_temporal = v24_temporal_enabled();
+    let pre_exposure = if (v24_temporal || crate::host::v114_enabled("temporal"))
         && (!up.pre_exposure.is_finite() || up.pre_exposure <= 0.0) {
         crate::host::v114_count(12, 1);
         1.0
@@ -1244,6 +1258,10 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         let (resource, state) = up.resources[i];
         if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
+            if v24_temporal && (i == EXPOSURE || i == REACTIVE) {
+                v24_optional_input_missing(i);
+                continue;
+            }
             return fail("an input could not be prepared");
         }
         let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
