@@ -2419,6 +2419,9 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// Actual CPU-to-card upload ranges in this plan; held until retirement.
+    uploads: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+    upload_number: u64,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4986,6 +4989,15 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
+        let upload_number = STARTED.load(Ordering::Acquire);
+        let uploads = if crate::toggled!("VICTORY_V24_UMCL_TELEMETRY") {
+            dirty.iter().filter_map(|(shadow, ranges)| {
+                let bytes: u64 = ranges.iter().map(|&(a,b)| (b-a) as u64).sum();
+                if bytes == 0 { return None; }
+                shadow.upload_submitted(upload_number);
+                Some((shadow.clone(), bytes))
+            }).collect()
+        } else { Vec::new() };
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -4994,6 +5006,8 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            uploads,
+            upload_number,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5111,6 +5125,11 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
+        // card_done follows the graphics completion and readback path.
+        // This records only upload retirement, never shader data currency.
+        for (shadow, _) in &plan.uploads {
+            shadow.upload_completed(plan.upload_number);
+        }
         if let Some(looks) = plan.looks {
             looks.read();
         }
