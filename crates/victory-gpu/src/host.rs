@@ -2837,6 +2837,7 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    physical_writes: Vec<crate::inplace::PhysicalSpan>,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -2987,12 +2988,12 @@ fn canonical_ownership() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_V24_CANONICAL_OWNERSHIP").is_some_and(|v| v == "1"))
 }
 
-fn canonical_writes(sent: &Sent) -> Vec<crate::inplace::PhysicalSpan> {
+fn canonical_writes(back: &[Declared], texture_back_ranges: &[(usize, usize)], writes: &[(usize, crate::queue::Written, usize)]) -> Vec<crate::inplace::PhysicalSpan> {
     if !canonical_ownership() { return Vec::new(); }
     let mut ranges = Vec::new();
-    join_ranges(&mut ranges, sent.back.iter().flat_map(|(_, r)| r.iter().copied())
-        .chain(sent.texture_back_ranges.iter().copied())
-        .chain(sent.writes.iter().map(|(at, _, len)| (*at, at.saturating_add(*len)))));
+    join_ranges(&mut ranges, back.iter().flat_map(|(_, r)| r.iter().copied())
+        .chain(texture_back_ranges.iter().copied())
+        .chain(writes.iter().map(|(at, _, len)| (*at, at.saturating_add(*len)))));
     crate::inplace::physical_spans(&ranges)
 }
 
@@ -5832,7 +5833,7 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let physical = canonical_writes(&sent);
+        let physical = sent.physical_writes;
         let most = {
             let mut line = line();
             let Line { line: items, written, physical_writes, lists: flying, target, .. } = &mut *line;
@@ -5891,7 +5892,7 @@ impl Host {
             return 0;
         };
         let number = sent.number;
-        let physical = canonical_writes(&sent);
+        let physical = sent.physical_writes;
         {
             let mut line = line();
             let Line { line: items, written, physical_writes, lists: flying, target, .. } = &mut *line;
@@ -6205,7 +6206,7 @@ impl Host {
         // and before heap/write-watch snapshots are consumed.
         let canonical_wait = late && canonical_blocked(runs);
         if canonical_wait {
-            static WAITS: AtomicU64 = AtomicU64::new(0);
+            static WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let count = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
             if count.is_power_of_two() {
                 tracing::info!(count, "V24 canonical ownership: waiting for physical alias writer");
@@ -6437,6 +6438,16 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
+            // Capture section generations before publishing this flight.
+            // Never rebuild an older flight's physical identity from a
+            // potentially remapped virtual address at retirement.
+            let back = crate::picked::with(declared, &picked.written);
+            let mut texture_back_ranges = Vec::new();
+            for list in runs {
+                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+            }
+            let writes: Vec<_> = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+            let physical_writes = canonical_writes(&back, &texture_back_ranges, &writes);
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
@@ -6463,17 +6474,13 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             split.part(5);
-            let back = crate::picked::with(declared, &picked.written);
-            let mut texture_back_ranges = Vec::new();
-            for list in runs {
-                texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
-            }
-            let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
+
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
+                physical_writes,
                 number: this_submission,
                 card,
                 back,
