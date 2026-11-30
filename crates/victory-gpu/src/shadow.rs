@@ -75,6 +75,27 @@ impl PieceEpoch {
 }
 
 const LEDGER_PIECES: usize = 4096;
+// 40 bytes per piece currently; at most 16 MiB of ledger data process-wide.
+const LEDGER_BYTES: usize = 16 << 20;
+static LEDGER_RESERVED: AtomicUsize = AtomicUsize::new(0);
+
+fn reserve_ledger(counter: &AtomicUsize, bytes: usize, limit: usize) -> bool {
+    counter.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+        |old| old.checked_add(bytes).filter(|&next| next <= limit)).is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn v24_piece_ledger_budget_never_overcommits() {
+    let counter = AtomicUsize::new(0);
+    assert!(reserve_ledger(&counter, 80, 100));
+    assert!(!reserve_ledger(&counter, 21, 100));
+    assert!(reserve_ledger(&counter, 20, 100));
+    assert_eq!(counter.load(Ordering::Acquire), 100);
+    counter.fetch_sub(80, Ordering::AcqRel);
+    assert!(reserve_ledger(&counter, 80, 100));
+    assert!(!reserve_ledger(&counter, usize::MAX, 100));
+}
 
 pub(crate) fn piece_ledger_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3249,6 +3270,11 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(ledger) = self.piece_epochs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            let bytes = ledger.len() * std::mem::size_of::<PieceEpoch>();
+            drop(ledger);
+            LEDGER_RESERVED.fetch_sub(bytes, Ordering::AcqRel);
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -5025,13 +5051,18 @@ impl Shadow {
 
     pub(crate) fn note_piece_epochs(&self, first: u32, count: u32, event: PieceEvent, number: u64) {
         if !piece_ledger_enabled() || count == 0 { return; }
-        let pieces = ((self.start as usize % PAGE).saturating_add(self.len as usize)).div_ceil(PAGE);
+        let pieces = ((self.start as usize % PIECE).saturating_add(self.len as usize)).div_ceil(PIECE);
         if pieces > LEDGER_PIECES { return; }
         let first = first as usize;
         let end = first.saturating_add(count as usize).min(pieces);
         if first >= end { return; }
         let mut ledger = self.piece_epochs.lock().unwrap_or_else(|e| e.into_inner());
-        let ledger = ledger.get_or_insert_with(|| vec![PieceEpoch::default(); pieces]);
+        if ledger.is_none() {
+            let bytes = pieces * std::mem::size_of::<PieceEpoch>();
+            if !reserve_ledger(&LEDGER_RESERVED, bytes, LEDGER_BYTES) { return; }
+            *ledger = Some(vec![PieceEpoch::default(); pieces]);
+        }
+        let ledger = ledger.as_mut().unwrap();
         for piece in &mut ledger[first..end] { piece.note(event, number); }
     }
 
