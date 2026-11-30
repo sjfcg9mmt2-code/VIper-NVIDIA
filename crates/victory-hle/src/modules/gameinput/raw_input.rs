@@ -173,6 +173,7 @@ struct Capture {
     max_ns: u64,
     report: Instant,
     diagnostics: bool,
+    remote_mouse: bool,
     pc: PcMouse,
     keyboard_packets: u64,
     mouse_packets: u64,
@@ -185,6 +186,7 @@ impl Capture {
         Self { bindings, keys: [None; 256], mouse: MouseState::default(),
             remainder: 0, next: 0, previous: 0, packets: 0, errors: 0,
             total_ns: 0, max_ns: 0, report: Instant::now(), diagnostics,
+            remote_mouse: false,
             pc: PcMouse::default(), keyboard_packets: 0, mouse_packets: 0,
             pad_changes: 0, motion_packets: 0, button_changes: 0 }
     }
@@ -219,6 +221,7 @@ impl Capture {
         let changed = self.mouse.buttons != 0 || self.keys.iter().any(Option::is_some)
             || self.pc.output(self.mouse.buttons) != PadState::default() || !self.pc.wheel_queue.is_empty();
         self.pc.clear();
+        if self.remote_mouse { super::super::lifecycle::reset_mouse_reference(); }
         self.keys.fill(None);
         self.mouse.buttons = 0;
         self.remainder = 0;
@@ -292,8 +295,19 @@ pub(super) fn refresh_focus(hub: &Hub) {
             if capture.clear() { publish(hub, capture, true, true); }
         } else {
             let before = capture.pc.output(capture.mouse.buttons);
+            let old_mouse = capture.mouse;
+            if capture.remote_mouse {
+                if let Some((dx, dy)) = super::super::lifecycle::captured_mouse_delta() {
+                    if dx != 0 || dy != 0 {
+                        capture.motion(dx.clamp(-32768,32767) as i32, dy.clamp(-32768,32767) as i32, 0, 0);
+                    }
+                }
+            }
             capture.pc.advance(now());
-            if capture.pc.output(capture.mouse.buttons) != before { publish(hub, capture, false, false); }
+            let mouse_changed = capture.mouse != old_mouse;
+            if mouse_changed || capture.pc.output(capture.mouse.buttons) != before {
+                publish(hub, capture, false, mouse_changed);
+            }
         }
         capture.report();
     }
@@ -305,6 +319,47 @@ pub(super) fn clear_focus() {
             if capture.clear() { publish(hub, capture, true, true); }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteMouseEvent { Button(u8, bool), Wheel(i16, i16) }
+
+fn remote_mouse_event(message: u32, wp: WPARAM) -> Option<RemoteMouseEvent> {
+    use RemoteMouseEvent::*;
+    let high = (wp >> 16) as u16;
+    Some(match message {
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => Button(1, true),
+        wm::WM_LBUTTONUP => Button(1, false),
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONDBLCLK => Button(2, true),
+        wm::WM_RBUTTONUP => Button(2, false),
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONDBLCLK => Button(4, true),
+        wm::WM_MBUTTONUP => Button(4, false),
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONDBLCLK | wm::WM_XBUTTONUP => {
+            let button = match high { 1 => 5, 2 => 6, _ => return None };
+            Button(button, message != wm::WM_XBUTTONUP)
+        }
+        wm::WM_MOUSEWHEEL => Wheel(high as i16, 0),
+        wm::WM_MOUSEHWHEEL => Wheel(0, high as i16),
+        _ => return None,
+    })
+}
+
+// Called by the title window procedure; no global hook or background input.
+pub(super) fn remote_mouse_message(hwnd: HWND, message: u32, wp: WPARAM) {
+    let Some(event) = remote_mouse_event(message, wp) else { return; };
+    let Some(hub) = RAW_HUB.get() else { return; };
+    let mut guard = lock(&CAPTURE);
+    let Some(capture) = guard.as_mut().filter(|c| c.remote_mouse) else { return; };
+    // SAFETY: only the foreground window (or its child) is accepted.
+    if !allowed() || unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) != wm::GetForegroundWindow() } {
+        return;
+    }
+    let before = capture.mouse;
+    match event {
+        RemoteMouseEvent::Button(button, down) => capture.button(button, down),
+        RemoteMouseEvent::Wheel(y, x) => capture.motion(0, 0, y, x),
+    }
+    if capture.mouse != before { publish(hub, capture, false, true); }
 }
 
 fn packet(lparam: LPARAM) {
@@ -347,6 +402,9 @@ fn packet(lparam: LPARAM) {
             }
         }
     } else if data.header.dwType == raw::RIM_TYPEMOUSE && n >= header + size_of::<raw::RAWMOUSE>() as u32 {
+        // RDP cursor sampling and window messages are the sole mouse
+        // source in remote mode, even if the session also sends raw input.
+        if capture.remote_mouse { return; }
         capture.mouse_packets = capture.mouse_packets.saturating_add(1);
         let mouse = unsafe { data.data.mouse };
         let pair = unsafe { mouse.Anonymous.Anonymous };
@@ -462,12 +520,14 @@ pub(super) fn start(hub: &'static Hub) {
             }
             let mut capture = Capture::new(bindings, diagnostics);
             if raw_pad { capture.pc.options = PcOptions::from_env(); }
+            capture.remote_mouse = std::env::var_os("VICTORY_REMOTE_MOUSE").is_some_and(|v| v == "1");
+            let remote_mouse = capture.remote_mouse;
             let pc = capture.pc.options;
             activate(hub, capture, raw_pad);
-            tracing::info!(raw_pad, pc_keys = pc.keys, pc_camera = pc.camera, pc_buttons = pc.buttons,
+            tracing::info!(raw_pad, remote_mouse, pc_keys = pc.keys, pc_camera = pc.camera, pc_buttons = pc.buttons,
                 pc_wheel = pc.wheel, sensitivity = pc.sensitivity, invert_y = pc.invert_y,
                 wheel_up = pc.wheel_up, wheel_down = pc.wheel_down,
-                "native raw keyboard/mouse input active (foreground only)");
+                "native input active (foreground only; remote mode uses cursor and window mouse messages)");
             let mut msg = wm::MSG::default();
             while wm::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 wm::DispatchMessageW(&msg);
@@ -557,4 +617,18 @@ mod tests {
         c.button(1, false);
         assert_eq!(c.mouse.buttons, 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn remote_mouse_messages_preserve_buttons_and_signed_wheel() {
+    use RemoteMouseEvent::*;
+    assert_eq!(remote_mouse_event(wm::WM_LBUTTONDOWN, 0), Some(Button(1,true)));
+    assert_eq!(remote_mouse_event(wm::WM_LBUTTONUP, 0), Some(Button(1,false)));
+    assert_eq!(remote_mouse_event(wm::WM_RBUTTONDBLCLK, 0), Some(Button(2,true)));
+    assert_eq!(remote_mouse_event(wm::WM_XBUTTONUP, 2 << 16), Some(Button(6,false)));
+    assert_eq!(remote_mouse_event(wm::WM_MOUSEWHEEL, (120usize)<<16), Some(Wheel(120,0)));
+    assert_eq!(remote_mouse_event(wm::WM_MOUSEWHEEL, ((-120i16) as u16 as usize)<<16), Some(Wheel(-120,0)));
+    assert_eq!(remote_mouse_event(wm::WM_MOUSEHWHEEL, (120usize)<<16), Some(Wheel(0,120)));
+    assert_eq!(remote_mouse_event(wm::WM_MOUSEMOVE, 0), None);
 }
