@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('baseline','retire','geometry','repair','all','v113','v114','v115','v116','v117','v118','v119')][string]$Stage = 'geometry',
     [ValidateSet('0','1')][string]$Umcl = '0',
+    [switch]$V24,
+    [ValidateSet('Lighting','PipelineRetry','PipelineDiagnostics','UmclTelemetry')][string[]]$DisableV24 = @(),
     [switch]$InputCandidate,
     [switch]$WorldStreaming,
     [switch]$StorageMetrics,
@@ -126,6 +128,13 @@ $more = @{
     VICTORY_V11_REPAIR_UNREADABLE = $(if ($Stage -eq 'repair') { '1' } else { '0' })
 }
 $more.VICTORY_UMCL = $Umcl
+if ($V24) {
+    $more.VICTORY_AMBIENT_ONCE = $(if ('Lighting' -notin $DisableV24) { '1' } else { '0' })
+    $more.VICTORY_V20_PSO_RETRY = $(if ('PipelineRetry' -notin $DisableV24) { '1' } else { '0' })
+    $more.VICTORY_V24_PSO_DIAGNOSTICS = $(if ('PipelineDiagnostics' -notin $DisableV24) { '1' } else { '0' })
+    $more.VICTORY_V24_UMCL_TELEMETRY = $(if ('UmclTelemetry' -notin $DisableV24) { '1' } else { '0' })
+}
+
 $more.VICTORY_LOG = 'info'
 $more.VICTORY_V22_STORAGE_FIT = if ($WorldStreaming) { '1' } else { '0' }
 $more.VICTORY_V22_STORAGE_METRICS = if ($StorageMetrics) { '1' } else { '0' }
