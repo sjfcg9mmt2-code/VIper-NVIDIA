@@ -120,7 +120,16 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    let normal = if on_card() { 256 << 20 } else { 768 << 20 };
+    static V24: OnceLock<bool> = OnceLock::new();
+    let enabled = *V24.get_or_init(|| std::env::var_os("VICTORY_V24_MEMORY_PRESSURE").is_some_and(|v| v == "1"));
+    spare_limit(normal, crate::residency::headroom(), enabled)
+}
+
+fn spare_limit(normal: u64, headroom: Option<u64>, enabled: bool) -> u64 {
+    if enabled && headroom.is_some_and(|n| n < 1536 << 20) {
+        normal.min(128 << 20)
+    } else { normal }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -382,5 +391,17 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod v24_spare_tests {
+    use super::spare_limit;
+    #[test]
+    fn spare_limit_only_under_severe_pressure() {
+        assert_eq!(spare_limit(768 << 20, Some(1024 << 20), true), 128 << 20);
+        assert_eq!(spare_limit(768 << 20, Some(1536 << 20), true), 768 << 20);
+        assert_eq!(spare_limit(768 << 20, None, true), 768 << 20);
+        assert_eq!(spare_limit(768 << 20, Some(1024 << 20), false), 768 << 20);
     }
 }
