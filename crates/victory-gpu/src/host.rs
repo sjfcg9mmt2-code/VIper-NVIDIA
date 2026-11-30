@@ -2373,6 +2373,46 @@ fn wide_merge() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
 }
 
+// Preserve source and destination byte coverage while batching adjacent
+// readback commands. Never bridge a gap or cross a resource identity.
+fn readback_runs(
+    count: usize,
+    region: impl Fn(usize) -> (u64, usize, usize, u64),
+    mut emit: impl FnMut(usize, usize, usize, u64),
+) -> usize {
+    let mut i = 0;
+    let mut commands = 0;
+    while i < count {
+        let (id, lo, mut hi, at) = region(i);
+        let mut j = i + 1;
+        while j < count {
+            let (next, nlo, nhi, nat) = region(j);
+            if next != id || nlo != hi || nat != at + (hi-lo) as u64 { break; }
+            hi = nhi;
+            j += 1;
+        }
+        emit(i, lo, hi, at);
+        commands += 1;
+        i = j;
+    }
+    commands
+}
+
+#[cfg(test)]
+#[test]
+fn v24_readback_runs_never_bridge_source_destination_or_resource_gaps() {
+    let regions = [(1,0,16,0),(1,16,32,16),(1,40,48,32),
+        (1,48,56,48),(2,56,64,56),(2,64,72,64)];
+    let mut out = Vec::new();
+    let n = readback_runs(regions.len(), |i| regions[i], |i,a,b,at| out.push((i,a,b,at)));
+    assert_eq!(n, 4);
+    assert_eq!(out, vec![(0,0,32,0),(2,40,48,32),(3,48,56,48),(4,56,72,56)]);
+    assert_eq!(readback_runs(0, |_| panic!(), |_,_,_,_| panic!()), 0);
+}
+
+static V24_READBACK_REGIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static V24_READBACK_COMMANDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One declared range of a copy in the card's memory, in a submission.
 struct CardRange {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
@@ -4250,6 +4290,9 @@ fn late_line(frames: f64) {
         let writer_issued = V24_WRITERS_ISSUED.load(Ordering::Relaxed);
         tracing::info!(writer_issued, writer_retired, outstanding = writer_issued.saturating_sub(writer_retired),
             "V24 declared card writer plans (not actual changed-byte versions)");
+        let regions = V24_READBACK_REGIONS.swap(0, Ordering::Relaxed);
+        let commands = V24_READBACK_COMMANDS.swap(0, Ordering::Relaxed);
+        tracing::info!(regions, commands, "V24 synchronous readback command coalescing");
     }
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
@@ -5743,8 +5786,22 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                    if crate::toggled!("VICTORY_V24_READBACK_PLAN") {
+                        let recorded = readback_runs(pieces.len(), |k| {
+                            let (i,lo,hi,at) = pieces[k];
+                            (plan.ranges[i].shadow.id(),lo,hi,at)
+                        }, |k,lo,hi,at| {
+                            // SAFETY: the enclosing recording block; same
+                            // resource and contiguous source/destination.
+                            list.CopyBufferRegion(fetched, at, &plan.ranges[pieces[k].0].shadow.buffer,
+                                lo as u64, (hi-lo) as u64);
+                        });
+                        V24_READBACK_REGIONS.fetch_add(pieces.len() as u64, Ordering::Relaxed);
+                        V24_READBACK_COMMANDS.fetch_add(recorded as u64, Ordering::Relaxed);
+                    } else {
+                        for &(i, lo, hi, at) in &pieces {
+                            list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        }
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
