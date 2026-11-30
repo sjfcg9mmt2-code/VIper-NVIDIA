@@ -6295,6 +6295,10 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        // Invalidate remapped canonical directory entries before any
+        // write-watch asking, refresh or snapshot consumes the directory.
+        // No GPU waits or remapping callbacks while MEMORY is held.
+        crate::memory::reconcile_submission(runs);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
