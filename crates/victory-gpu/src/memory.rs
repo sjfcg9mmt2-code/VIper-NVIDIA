@@ -425,8 +425,7 @@ impl Memory {
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
-            self.hold(page, at, copy);
-            return true;
+            return self.hold(page, at, copy);
         }
         if !self.another() {
             return false;
@@ -434,8 +433,7 @@ impl Memory {
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
-        true
+        self.hold(page, at, copy)
     }
 
     /// Another arena's pages.
@@ -506,6 +504,7 @@ impl Memory {
     fn attach_canonical(&mut self, page: u64) -> bool {
         let Some(key) = Self::physical_page(page) else { return false; };
         let Some(backing) = self.canonical.get_mut(&key) else { return false; };
+        if !backing.initialized { return false; }
         backing.attach();
         let (at, copy, taken) = (backing.at, backing.copy, backing.taken);
         let lifetime = self.page_lifetime();
@@ -518,7 +517,7 @@ impl Memory {
         true
     }
 
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
+    fn hold(&mut self, page: u64, at: usize, copy: usize) -> bool {
         let canonical = Self::physical_page(page);
         // A new physical lifetime gets its own slot. A concurrent remap
         // may have appeared between attach and allocation: fall back to an
@@ -529,8 +528,21 @@ impl Memory {
         }
         let lifetime = self.page_lifetime();
         self.pages.insert(page, Held { canonical, lifetime, at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        if let Some(key) = canonical {
+            let mut scratch = vec![0; PAGE as usize];
+            if !self.capture_arena(page, 0, PAGE as usize, false, None, &mut scratch) {
+                // No directory entry or GPU-visible address was published.
+                // This is an unpublished reservation, not a retired slot.
+                self.pages.remove(&page);
+                self.canonical.remove(&key);
+                self.free.push((copy, at));
+                return false;
+            }
+        }
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        if canonical.is_some() { crate::watch::wrote(self.entry(page) as usize, 8); }
+        true
     }
 
     fn release_page(&mut self, page: u64) {
@@ -599,20 +611,25 @@ impl Memory {
     /// given back.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
-        let owned: Vec<(u64, u64)> = if canonical_arena_enabled() {
-            packed.owned
+        if canonical_arena_enabled() {
+            for (page, lifetime) in packed.owned {
+                self.release_packed_owner(page, Some(lifetime));
+            }
         } else {
-            (address / PAGE..=(address + packed.len - 1) / PAGE).map(|page| (page, 0)).collect()
-        };
-        for (page, lifetime) in owned {
-            let Some(held) = self.pages.get_mut(&page) else { continue };
-            if canonical_arena_enabled() && held.lifetime != lifetime { continue; }
-            held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
-                self.release_page(page);
+            for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+                self.release_packed_owner(page, None);
             }
         }
         self.stats.gone += 1;
+    }
+
+    fn release_packed_owner(&mut self, page: u64, lifetime: Option<u64>) {
+        let Some(held) = self.pages.get_mut(&page) else { return; };
+        if lifetime.is_some_and(|expected| expected != held.lifetime) { return; }
+        held.owners = held.owners.saturating_sub(1);
+        if held.owners == 0 && held.theirs {
+            self.release_page(page);
+        }
     }
 
     fn packed_lifetimes_current(&self, address: u64) -> bool {
@@ -854,7 +871,7 @@ impl Memory {
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
-        self.hold(page, at, copy);
+        if !self.hold(page, at, copy) { return false; }
         crate::watch::wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
         true
