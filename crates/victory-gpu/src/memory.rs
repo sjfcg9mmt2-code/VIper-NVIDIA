@@ -191,6 +191,8 @@ struct Memory {
     /// By title page.
     pages: HashMap<u64, Held>,
     canonical: HashMap<PhysicalPage, CanonicalArena>,
+    canonical_virtual: HashMap<u64, PhysicalPage>,
+    mapping_epoch: u64,
     /// Slots no longer mapped by any alias; never recycle them into another
     /// physical lifetime while recorded lists may still name this directory.
     canonical_quarantined: usize,
@@ -246,6 +248,8 @@ struct Stats {
     captures: u64,
     capture_retries: u64,
     forced_bytes: u64,
+    remap_invalidations: u64,
+    remap_scans: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -285,6 +289,8 @@ impl Memory {
             arenas: Vec::new(),
             pages: HashMap::new(),
             canonical: HashMap::new(),
+            canonical_virtual: HashMap::new(),
+            mapping_epoch: 0,
             canonical_quarantined: 0,
             next_page_lifetime: 0,
             order: Vec::new(),
@@ -510,6 +516,7 @@ impl Memory {
         let lifetime = self.page_lifetime();
         self.pages.insert(page, Held { canonical: Some(key), lifetime, at, copy, taken, looked: u64::MAX,
             born: self.frame, owners: 0, theirs: false });
+        self.canonical_virtual.insert(page, key);
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
         crate::watch::wrote(self.entry(page) as usize, 8);
@@ -541,7 +548,10 @@ impl Memory {
         }
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
-        if canonical.is_some() { crate::watch::wrote(self.entry(page) as usize, 8); }
+        if let Some(key) = canonical {
+            self.canonical_virtual.insert(page, key);
+            crate::watch::wrote(self.entry(page) as usize, 8);
+        }
         true
     }
 
@@ -550,6 +560,7 @@ impl Memory {
         // SAFETY: a directory entry under MEMORY's mutex.
         unsafe { self.entry(page).write_volatile(0) };
         if let Some(key) = held.canonical {
+            self.canonical_virtual.remove(&page);
             crate::watch::wrote(self.entry(page) as usize, 8);
             if self.canonical.get_mut(&key).is_some_and(CanonicalArena::detach) {
                 self.canonical.remove(&key);
@@ -598,6 +609,19 @@ impl Memory {
         backing.captured(if lo == 0 && hi == PAGE as usize { epoch } else { None });
         self.stats.captures += 1;
         true
+    }
+
+    // Called before shader-directory preparation, even for pages not
+    // explicitly named by the current list (indirect shader pointers).
+    // Invalidation does not allocate a replacement or recycle backing.
+    fn reconcile_canonical_mappings(&mut self) {
+        let (epoch, invalid) = crate::inplace::canonical_invalidations(
+            self.mapping_epoch, self.canonical_virtual.iter().map(|(&p, &k)| (p, k)));
+        if epoch == self.mapping_epoch { return; }
+        self.mapping_epoch = epoch;
+        self.stats.remap_scans += 1;
+        self.stats.remap_invalidations += invalid.len() as u64;
+        for page in invalid { self.release_page(page); }
     }
 
     fn check_canonical_mapping(&mut self, page: u64) {
@@ -1019,6 +1043,7 @@ impl Memory {
                 aliases = self.canonical.values().map(|b| b.refs).sum::<usize>(),
                 quarantined = self.canonical_quarantined,
                 captures = s.captures, retries = s.capture_retries, forced_bytes = s.forced_bytes,
+                remap_scans = s.remap_scans, remap_invalidations = s.remap_invalidations,
                 "V24 writable canonical arena");
         }
         tracing::info!(
@@ -1148,6 +1173,17 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+// A list that binds the raw-address directory needs its remap journal
+// reconciled before submission snapshots/refresh planning consume it.
+const DIRECTORY_READ: usize = usize::MAX - 0x6d;
+
+pub(crate) fn reconcile_submission(runs: &[&HostList]) {
+    if !canonical_arena_enabled() || !runs.iter().any(|l| l.used(DIRECTORY_READ)) { return; }
+    if let Some(memory) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        memory.reconcile_canonical_mappings();
+    }
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -1168,6 +1204,7 @@ pub(crate) fn ready(
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    if canonical_arena_enabled() { m.reconcile_canonical_mappings(); }
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
@@ -1190,7 +1227,6 @@ pub(crate) fn ready(
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
-    const READ: usize = usize::MAX - 0x6d;
     let named = |kind: usize, at: u64| list.first_use(usize::MAX - (kind << 26) - (at / PAGE) as usize);
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units (the builder's alone). A constant that only
@@ -1309,7 +1345,7 @@ pub(crate) fn ready(
     // may run after this one's (structures unpacked from zeros, and then
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
-    let first_read = list.first_use(READ);
+    let first_read = list.first_use(DIRECTORY_READ);
     if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
         m.bring_up(list);
     }
