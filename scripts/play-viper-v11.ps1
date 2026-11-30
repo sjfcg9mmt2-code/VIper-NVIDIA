@@ -5,6 +5,7 @@ param(
     [ValidateSet('0','1')][string]$Umcl = '0',
     [switch]$V24,
     [switch]$CanonicalArena,
+    [switch]$PieceLedger,
     [ValidateSet('Lighting','PipelineRetry','PipelineDiagnostics','UmclTelemetry','Streaming','MemoryPressure','Temporal','AsyncMigration','CanonicalSnapshot','CanonicalOwnership','DirtyPlan','ReadbackPlan')][string[]]$DisableV24 = @(),
     [switch]$InputCandidate,
     [switch]$WorldStreaming,
@@ -131,6 +132,7 @@ $more = @{
 $more.VICTORY_UMCL = $Umcl
 if ($CanonicalArena -and (-not $V24 -or $Umcl -ne '1' -or 'CanonicalOwnership' -in $DisableV24)) { throw '-CanonicalArena requires -V24 -Umcl 1 with CanonicalOwnership enabled.' }
 $more.VICTORY_V24_CANONICAL_ARENA = $(if ($CanonicalArena) { '1' } else { '0' })
+$more.VICTORY_V24_PIECE_LEDGER = $(if ($PieceLedger) { '1' } else { '0' })
 if ($V24) {
     $more.VICTORY_AMBIENT_ONCE = $(if ('Lighting' -notin $DisableV24) { '1' } else { '0' })
     $more.VICTORY_V20_PSO_RETRY = $(if ('PipelineRetry' -notin $DisableV24) { '1' } else { '0' })
