@@ -181,13 +181,15 @@ static MIGRATION_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 fn migrate(host: &Host, source: &ID3D12Resource, bytes: u64) -> Option<Migration> {
     if !migration_enabled() || on_card() { return None; }
-    let capacity = migration_capacity(bytes)?;
-    let mut pool = MIGRATION_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    // Trim cached local resources even if this snapshot is too small to
+    // migrate. Under pressure no new migration is started.
     if migration_pressure() {
-        pool.clear();
+        MIGRATION_SPARE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         migration_stat(&MIGRATION_FALLBACK, "system pressure", bytes);
         return None;
     }
+    let capacity = migration_capacity(bytes)?;
+    let mut pool = MIGRATION_SPARE.lock().unwrap_or_else(|e| e.into_inner());
     let [budget, used, ..] = host.video_memory()?;
     // Deliberately conservative for reused slots too. Budget samples may lag;
     // the two-slot hard limit bounds all live and cached local allocations.
@@ -233,6 +235,10 @@ fn migrate(host: &Host, source: &ID3D12Resource, bytes: u64) -> Option<Migration
         queue.ExecuteCommandLists(&[Some(command)]);
         // No fallback after ExecuteCommandLists: the source and slot are in use.
         if let Err(e) = queue.Signal(&slot.fence, slot.value) {
+            // Even a custom failure reporter that unwinds must not release
+            // resources named by the already submitted copy command.
+            std::mem::forget(source.clone());
+            std::mem::forget(slot);
             fail(format_args!("V24 snapshot migration signal failed: {e}"));
         }
         migration_stat(if reused { &MIGRATION_REUSED } else { &MIGRATION_NEW },
@@ -243,6 +249,20 @@ fn migrate(host: &Host, source: &ID3D12Resource, bytes: u64) -> Option<Migration
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // give_back takes the slot only after the graphics fence retires.
+        // An unexpected early drop has no such proof. Retain both resources
+        // rather than freeing memory that either GPU queue may still use.
+        // This is an abnormal-path bounded leak, not a normal pool return.
+        if let Some(slot) = self.migration.take() {
+            std::mem::forget(self.buffer.clone());
+            std::mem::forget(slot);
+            tracing::error!("V24 snapshot dropped without retirement; GPU resources retained");
+        }
+    }
+}
 
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
