@@ -2412,6 +2412,33 @@ fn v24_readback_runs_never_bridge_source_destination_or_resource_gaps() {
 
 static V24_READBACK_REGIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static V24_READBACK_COMMANDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static V24_READBACK_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn readback_trim(capacity: u64, used: u64, pressure: bool) -> bool {
+    // Keep a useful working set. Shrink only very oversized idle staging
+    // buffers, after the fetch fence AND every CPU merge have finished.
+    pressure && capacity >= 64 << 20 && used <= capacity / 4
+}
+
+fn trim_readback(buffer: &mut Option<(ID3D12Resource, usize, u64)>, used: u64) {
+    if !crate::toggled!("VICTORY_V24_READBACK_PLAN") { return; }
+    let Some(capacity) = buffer.as_ref().map(|b| b.2) else { return; };
+    if readback_trim(capacity, used, crate::residency::pressured()) {
+        *buffer = None;
+        V24_READBACK_TRIMMED.fetch_add(capacity, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v24_readback_trim_only_oversized_under_pressure() {
+    const M: u64 = 1 << 20;
+    assert!(!readback_trim(256*M, 1*M, false));
+    assert!(!readback_trim(32*M, 0, true));
+    assert!(!readback_trim(64*M, 17*M, true));
+    assert!(readback_trim(64*M, 16*M, true));
+    assert!(readback_trim(256*M, 0, true));
+}
 
 /// One declared range of a copy in the card's memory, in a submission.
 struct CardRange {
@@ -4292,7 +4319,8 @@ fn late_line(frames: f64) {
             "V24 declared card writer plans (not actual changed-byte versions)");
         let regions = V24_READBACK_REGIONS.swap(0, Ordering::Relaxed);
         let commands = V24_READBACK_COMMANDS.swap(0, Ordering::Relaxed);
-        tracing::info!(regions, commands, "V24 synchronous readback command coalescing");
+        let trimmed_bytes = V24_READBACK_TRIMMED.swap(0, Ordering::Relaxed);
+        tracing::info!(regions, commands, trimmed_bytes, "V24 readback planning and retired staging trim");
     }
     crate::descriptor::v113_log(frames);
     crate::ambient::v11_log(frames);
@@ -5391,6 +5419,7 @@ impl Host {
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
             crate::shadow::relay_fetched(after);
+            if let Some(f) = fetch.as_mut() { trim_readback(&mut f.buffer, 0); }
             return;
         }
         let Some(f) = fetch.as_mut() else {
@@ -5549,6 +5578,9 @@ impl Host {
         }
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
+        // The copy fence was waited for; the worker merge has joined.
+        drop(buffer);
+        if let Some(f) = fetch.as_mut() { trim_readback(&mut f.buffer, total); }
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
@@ -5869,6 +5901,8 @@ impl Host {
                 }
             }
         }
+        // No CPU jobs retain the readback mapping here.
+        trim_readback(&mut work.fetched, total);
         for (r, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             let (from, to) = r.declared;
