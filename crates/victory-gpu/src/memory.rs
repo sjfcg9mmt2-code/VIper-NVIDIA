@@ -118,8 +118,32 @@ pub(crate) enum Use {
     Builds { back: bool },
 }
 
+type PhysicalPage = (u64, u64);
+
+fn canonical_arena_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V24_CANONICAL_ARENA").is_some_and(|v| v == "1"))
+}
+
+// The arena slot is shared by aliases of a complete physical page. The
+// per-virtual-page owners still track packed structure lifetimes.
+#[derive(Debug, PartialEq, Eq)]
+struct CanonicalArena {
+    at: usize,
+    copy: usize,
+    refs: usize,
+    taken: u64,
+}
+
+impl CanonicalArena {
+    fn new(at: usize, copy: usize) -> Self { Self { at, copy, refs: 1, taken: 0 } }
+    fn attach(&mut self) { self.refs += 1; }
+    fn detach(&mut self) -> bool { self.refs -= 1; self.refs == 0 }
+}
+
 /// A page of title memory in an arena.
 struct Held {
+    canonical: Option<PhysicalPage>,
     /// Where in the arena's memory, and the arena's place in `copies`.
     at: usize,
     copy: usize,
@@ -155,6 +179,10 @@ struct Memory {
     arenas: Vec<(usize, usize)>,
     /// By title page.
     pages: HashMap<u64, Held>,
+    canonical: HashMap<PhysicalPage, CanonicalArena>,
+    /// Slots no longer mapped by any alias; never recycle them into another
+    /// physical lifetime while recorded lists may still name this directory.
+    canonical_quarantined: usize,
     /// Their numbers in the order they came, and where the sweep is.
     order: Vec<u64>,
     sweep: usize,
@@ -241,6 +269,8 @@ impl Memory {
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
+            canonical: HashMap::new(),
+            canonical_quarantined: 0,
             order: Vec::new(),
             sweep: 0,
             windows: 0,
@@ -321,6 +351,7 @@ impl Memory {
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
+        self.check_canonical_mapping(page);
         if self.copy_of(page).is_some() {
             return true;
         }
@@ -369,7 +400,9 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        if self.attach_canonical(page) { return true; }
+        if self.pages.len() >= MOST || (canonical_arena_enabled() && self.free.is_empty()
+            && self.arenas.len() * (ARENA / PAGE) as usize >= MOST) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
             return false;
@@ -399,6 +432,9 @@ impl Memory {
     /// the kernel under `upload::reserve`). A reservation whose copy could
     /// not be made is given back, not left behind.
     fn another(&mut self) -> bool {
+        if canonical_arena_enabled() && self.arenas.len() * (ARENA / PAGE) as usize >= MOST {
+            return false;
+        }
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         static FAILED: AtomicU64 = AtomicU64::new(u64::MAX);
         static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -438,10 +474,60 @@ impl Memory {
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
-    fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+    fn physical_page(page: u64) -> Option<PhysicalPage> {
+        if !canonical_arena_enabled() { return None; }
+        let at = usize::try_from(page.checked_mul(PAGE)?).ok()?;
+        crate::inplace::canonical_page(at)
+    }
+
+    fn attach_canonical(&mut self, page: u64) -> bool {
+        let Some(key) = Self::physical_page(page) else { return false; };
+        let Some(backing) = self.canonical.get_mut(&key) else { return false; };
+        backing.attach();
+        let (at, copy, taken) = (backing.at, backing.copy, backing.taken);
+        self.pages.insert(page, Held { canonical: Some(key), at, copy, taken, looked: u64::MAX,
+            born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        crate::watch::wrote(self.entry(page) as usize, 8);
+        tracing::debug!(page, ?key, copy, "V24 shared writable arena alias");
+        true
+    }
+
+    fn hold(&mut self, page: u64, at: usize, copy: usize) {
+        let canonical = Self::physical_page(page);
+        // A new physical lifetime gets its own slot. A concurrent remap
+        // may have appeared between attach and allocation: fall back to an
+        // independent legacy page rather than replace a live backing.
+        let canonical = canonical.filter(|key| !self.canonical.contains_key(key));
+        if let Some(key) = canonical {
+            self.canonical.insert(key, CanonicalArena::new(at, copy));
+        }
+        self.pages.insert(page, Held { canonical, at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.order.push(page);
+        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+    }
+
+    fn release_page(&mut self, page: u64) {
+        let Some(held) = self.pages.remove(&page) else { return; };
+        // SAFETY: a directory entry under MEMORY's mutex.
+        unsafe { self.entry(page).write_volatile(0) };
+        crate::watch::wrote(self.entry(page) as usize, 8);
+        if let Some(key) = held.canonical {
+            if self.canonical.get_mut(&key).is_some_and(CanonicalArena::detach) {
+                self.canonical.remove(&key);
+                self.canonical_quarantined += 1;
+            }
+        } else {
+            self.free.push((held.copy, held.at));
+        }
+    }
+
+    fn check_canonical_mapping(&mut self, page: u64) {
+        let Some(key) = self.pages.get(&page).and_then(|h| h.canonical) else { return; };
+        if Self::physical_page(page) != Some(key) {
+            self.release_page(page);
+        }
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -452,10 +538,7 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+                self.release_page(page);
             }
         }
         self.stats.gone += 1;
@@ -537,6 +620,9 @@ impl Memory {
     /// Takes the pages `[first, end)` that are in arenas from title memory
     /// where it wrote them.
     fn bring(&mut self, first: u64, end: u64) {
+        if canonical_arena_enabled() {
+            for page in first..end { self.check_canonical_mapping(page); }
+        }
         // Once a frame: the builder names the same pages list after list.
         let frame = self.frame;
         if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
@@ -557,11 +643,17 @@ impl Memory {
                 .as_ref()
                 .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
             let now = answer.as_ref().map_or(1, |a| a.0);
-            let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
+            // A second alias must never resend a whole page solely because
+            // this virtual address is new. Use the canonical upload version.
+            let shared = held.canonical.and_then(|key| self.canonical.get_mut(&key));
+            let taken = shared.as_ref().map_or(held.taken, |b| b.taken);
+            let stale = taken == 0 || wrote.is_none_or(|w| w > taken);
             if !stale {
                 continue;
             }
-            let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+            let never = taken == 0;
+            held.taken = now.max(taken).max(1);
+            if let Some(shared) = shared { shared.taken = held.taken; }
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
@@ -656,6 +748,10 @@ impl Memory {
         {
             return false;
         }
+        if self.attach_canonical(page) {
+            self.take(page, 0, PAGE as usize, false);
+            return true;
+        }
         let Some((copy, at)) = self.free.pop() else {
             return false;
         };
@@ -669,6 +765,7 @@ impl Memory {
     /// a submission; `whole`: sent whether they differ from those last taken
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
+        self.check_canonical_mapping(page);
         let Some(held) = self.pages.get(&page) else { return };
         let shadow = &self.copies[held.copy];
         let base = held.at - shadow.span().0 as usize;
@@ -796,6 +893,12 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        if canonical_arena_enabled() {
+            tracing::info!(physical_pages = self.canonical.len(),
+                aliases = self.canonical.values().map(|b| b.refs).sum::<usize>(),
+                quarantined = self.canonical_quarantined,
+                "V24 writable canonical arena");
+        }
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
@@ -990,7 +1093,7 @@ pub(crate) fn ready(
             }
         }
     }
-    let mut came = [held(m) - before, 0, 0, 0];
+    let mut came = [held(m).saturating_sub(before), 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
         let mut packed = false;
@@ -1335,5 +1438,31 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+}
+
+
+#[cfg(test)]
+mod v24_canonical_arena_tests {
+    use super::*;
+
+    #[test]
+    fn v24_canonical_arena_alias_lifetime_and_version() {
+        let mut backing = CanonicalArena::new(0x10000, 2);
+        backing.taken = 17;
+        backing.attach();
+        assert_eq!((backing.refs, backing.taken, backing.at, backing.copy), (2, 17, 0x10000, 2));
+        assert!(!backing.detach());
+        assert_eq!(backing.taken, 17);
+        assert!(backing.detach());
+    }
+
+    #[test]
+    fn v24_canonical_arena_new_lifetime_is_uninitialized() {
+        let mut old = CanonicalArena::new(0x10000, 2);
+        old.taken = 90;
+        let new = CanonicalArena::new(0x20000, 2);
+        assert_eq!(new.taken, 0);
+        assert_ne!(old.at, new.at);
     }
 }
