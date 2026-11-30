@@ -400,7 +400,8 @@ impl Memory {
             }
             return false;
         }
-        if self.attach_canonical(page) { return true; }
+        // Bound the number of virtual aliases too, not just physical slots.
+        if self.pages.len() < MOST && self.attach_canonical(page) { return true; }
         if self.pages.len() >= MOST || (canonical_arena_enabled() && self.free.is_empty()
             && self.arenas.len() * (ARENA / PAGE) as usize >= MOST) {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -512,8 +513,8 @@ impl Memory {
         let Some(held) = self.pages.remove(&page) else { return; };
         // SAFETY: a directory entry under MEMORY's mutex.
         unsafe { self.entry(page).write_volatile(0) };
-        crate::watch::wrote(self.entry(page) as usize, 8);
         if let Some(key) = held.canonical {
+            crate::watch::wrote(self.entry(page) as usize, 8);
             if self.canonical.get_mut(&key).is_some_and(CanonicalArena::detach) {
                 self.canonical.remove(&key);
                 self.canonical_quarantined += 1;
@@ -652,7 +653,7 @@ impl Memory {
                 continue;
             }
             let never = taken == 0;
-            held.taken = now.max(taken).max(1);
+            held.taken = if held.canonical.is_some() { now.max(taken).max(1) } else { now.max(1) };
             if let Some(shared) = shared { shared.taken = held.taken; }
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
@@ -748,6 +749,7 @@ impl Memory {
         {
             return false;
         }
+        if canonical_arena_enabled() && self.pages.len() >= MOST { return false; }
         if self.attach_canonical(page) {
             self.take(page, 0, PAGE as usize, false);
             return true;
