@@ -357,6 +357,40 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+// Byte prefix offsets are relative to the snapshot's pair section.
+// Empty chunks do not occupy space; workers never overlap.
+fn pair_chunks<'a>(ranges: &'a [(usize, usize)], mut emit: impl FnMut(&'a [(usize, usize)], usize)) -> usize {
+    let mut words = 0;
+    for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+        let n = chunk.iter().filter(|&&(a,b)| short(a,b-a)).map(|&(a,b)| (b-a)/4).sum::<usize>();
+        if n != 0 {
+            emit(chunk, words * 8);
+            words += n;
+        }
+    }
+    words
+}
+
+#[cfg(test)]
+#[test]
+fn v24_dirty_plan_pair_chunks_match_reference() {
+    let mut ranges = Vec::new();
+    for i in 0..(RUNS_AT_A_TIME * 3 + 11) {
+        let a = i * 1024 + usize::from(i % 7 == 0);
+        let n = if i / RUNS_AT_A_TIME == 1 { 512 } else { [0,4,16,256,260,512][i % 6] };
+        ranges.push((a, a+n));
+    }
+    let mut prefix = 0;
+    let words = pair_chunks(&ranges, |chunk, offset| {
+        assert_eq!(offset, prefix * 8);
+        prefix += chunk.iter().filter(|&&(a,b)| short(a,b-a)).map(|&(a,b)| (b-a)/4).sum::<usize>();
+    });
+    let expected = ranges.iter().filter(|&&(a,b)| short(a,b-a)).map(|&(a,b)| (b-a)/4).sum::<usize>();
+    assert_eq!(words, expected);
+    assert_eq!(prefix, expected);
+    assert_eq!(pair_chunks(&[], |_,_| panic!("empty work")), 0);
+}
+
 static V21_OVERLAP_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(super) fn v21_overlap_rounds() -> u64 {
@@ -484,15 +518,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
         let words: usize = if planned {
             // Classify pair chunks once and retain their prefix offsets.
-            let mut words = 0;
-            for chunk in ranges.chunks(RUNS_AT_A_TIME) {
-                let n = chunk.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum::<usize>();
-                if n != 0 {
-                    work.push((from, chunk, at as usize + words * 8));
-                    words += n;
-                }
-            }
-            words
+            pair_chunks(ranges, |chunk, offset| work.push((from, chunk, at as usize + offset)))
         } else {
             ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum()
         };
