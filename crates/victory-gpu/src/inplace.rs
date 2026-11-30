@@ -469,6 +469,20 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     v.key(section, offset + within as u64).and_then(|key| v.pages.get(&key)).cloned().unwrap_or_default()
 }
 
+/// Identity of a contiguous aliased physical byte range, while the current
+/// mapping is registered. Consumers must not infer ownership from this key:
+/// it describes location and lifetime, not the bytes' version or readiness.
+pub(crate) fn canonical_alias_range(at: usize, len: usize) -> Option<(u64, u64, usize)> {
+    if len == 0 || at.checked_add(len).is_none() { return None; }
+    let v = views();
+    if v.pages_twice == 0 { return None; }
+    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else { return None; };
+    let page = offset - offset % K64 as u64;
+    let key = v.key(section, page)?;
+    if v.pages.get(&key)?.len() < 2 { return None; }
+    Some((key.0, offset, len))
+}
+
 /// The title views that show any of the physical bytes `[offset, offset +
 /// len)` of `section`, as `(address, bytes)` ranges in address order; not
 /// those of a page shown in very many views (`MANY_VIEWS`).
