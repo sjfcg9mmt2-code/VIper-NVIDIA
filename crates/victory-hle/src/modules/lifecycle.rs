@@ -183,6 +183,10 @@ fn capture_mouse(hwnd: HWND, active: bool) {
     }
 }
 
+pub(super) fn reset_mouse_reference() {
+    MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).reference = None;
+}
+
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
     if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,7 +197,8 @@ pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
         if wm::GetCursorPos(&mut point) == 0 { state.reference = None; return None; }
         let point = (point.x, point.y);
         let warp = std::env::var_os("VICTORY_MOUSE_WARP").is_some_and(|v| v == "1");
-        let warped = (warp && wm::SetCursorPos(state.center.0, state.center.1) != 0)
+        // Avoid issuing repeated cursor warps while already centred.
+        let warped = (warp && (point == state.center || wm::SetCursorPos(state.center.0, state.center.1) != 0))
             .then_some(state.center);
         Some(mouse_motion(&mut state.reference, point, warped))
     }
@@ -364,8 +369,16 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         english_input();
     }
-    if message == wm::WM_ACTIVATEAPP && wparam == 0 {
+    if (message == wm::WM_ACTIVATEAPP && wparam == 0) || message == wm::WM_KILLFOCUS {
         super::gameinput::clear_raw_focus();
+    }
+    if message == wm::WM_DISPLAYCHANGE && enabled("VICTORY_REMOTE_MOUSE") {
+        // SAFETY: this is the hooked window's own thread. RDP can change
+        // the session display geometry when the client reconnects.
+        if unsafe { wm::GetParent(hwnd).is_null() } { fullscreen(hwnd); }
+    }
+    if enabled("VICTORY_REMOTE_MOUSE") {
+        super::gameinput::remote_mouse_message(hwnd, message, wparam);
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),
