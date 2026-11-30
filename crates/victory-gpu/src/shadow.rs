@@ -25,7 +25,29 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 /// A title buffer's host copy.
+// Upload retirement is tracked separately from shader-produced data and
+// CPU capture epochs. A completed upload does not assert that later UAV
+// stores have been read back, nor that untouched bytes are current.
+#[derive(Default)]
+struct UploadProgress {
+    submitted: AtomicU64,
+    completed: AtomicU64,
+}
+impl UploadProgress {
+    fn submit(&self, number: u64) {
+        self.submitted.fetch_max(number, Ordering::Release);
+    }
+    fn complete(&self, number: u64) {
+        self.completed.fetch_max(number, Ordering::Release);
+    }
+    fn observe(&self) -> (u64, u64) {
+        let completed = self.completed.load(Ordering::Acquire);
+        (self.submitted.load(Ordering::Acquire), completed)
+    }
+}
+
 pub(crate) struct Shadow {
+    upload_progress: UploadProgress,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -3669,6 +3691,7 @@ impl Shadow {
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
+            upload_progress: UploadProgress::default(),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -4903,6 +4926,18 @@ impl Shadow {
 
     /// Whether shaders read and write this copy in the card's own memory
     /// ([`cards`]).
+    pub(crate) fn upload_submitted(&self, number: u64) {
+        self.upload_progress.submit(number);
+    }
+
+    pub(crate) fn upload_completed(&self, number: u64) {
+        self.upload_progress.complete(number);
+    }
+
+    pub(crate) fn upload_progress(&self) -> (u64, u64) {
+        self.upload_progress.observe()
+    }
+
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
     }
@@ -6501,4 +6536,18 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+#[test]
+fn v24_upload_progress_distinguishes_submitted_and_retired_transfers() {
+    let p = UploadProgress::default();
+    assert_eq!(p.observe(), (0, 0));
+    p.submit(3);
+    p.submit(7);
+    p.complete(3);
+    assert_eq!(p.observe(), (7, 3));
+    p.complete(7);
+    p.complete(3);
+    assert_eq!(p.observe(), (7, 7));
 }
