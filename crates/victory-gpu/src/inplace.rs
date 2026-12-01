@@ -328,6 +328,7 @@ impl Views {
 
     fn forget_view(&mut self, base: usize) {
         let Some((bytes, section, offset)) = self.views.remove(&base) else { return; };
+        crate::umcl_observe_v27::removed(base);
         self.mapping_epoch = self.mapping_epoch.checked_add(1).expect("view epoch exhausted");
         let Some(generation) = self.generations.get(&section).copied() else { return; };
         for k in 0..bytes.div_ceil(K64) {
@@ -377,6 +378,7 @@ impl Views {
         self.forget_view(at);
         let generation = self.generation(section);
         self.views.insert(at, (len, section, offset));
+        crate::umcl_observe_v27::mapped(at, len, generation, offset);
         self.mapping_epoch = self.mapping_epoch.checked_add(1).expect("view epoch exhausted");
         for k in 0..len.div_ceil(K64) {
             let shown = self.pages.entry((generation, offset + (k * K64) as u64)).or_default();
