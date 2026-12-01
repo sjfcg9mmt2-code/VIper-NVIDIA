@@ -4379,6 +4379,8 @@ fn late_line(frames: f64) {
     v119_log(frames);
     send::v25_log(frames);
     crate::list::v25_barrier_log(frames);
+    crate::draw::v25_descriptor_log(frames);
+    crate::ambient::v25_light_log(frames);
     if crate::toggled!("VICTORY_V24_UMCL_TELEMETRY") {
         let retired = V24_UPLOAD_RETIRED.load(Ordering::Relaxed);
         let issued = V24_UPLOAD_ISSUED.load(Ordering::Relaxed);
