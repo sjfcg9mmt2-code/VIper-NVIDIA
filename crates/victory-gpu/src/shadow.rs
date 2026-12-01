@@ -1760,8 +1760,7 @@ fn v27_dispose_snapshots(batch:Vec<Vec<u8>>){
     }
     let bytes=batch.iter().fold(0u64,|sum,v|sum.saturating_add(v.capacity() as u64));
     let Some(tx)=v27_drop_worker() else{drop(batch);return;};
-    if V27_DROP_BYTES.fetch_update(Ordering::AcqRel,Ordering::Acquire,
-        |n|n.checked_add(bytes).filter(|&end|end<=V27_DROP_MAX)).is_err(){
+    if !crate::umcl_shadow_v27::reserve_retired(&V27_DROP_BYTES,bytes,V27_DROP_MAX){
         V27_DROP_STATS[2].fetch_add(bytes,Ordering::Relaxed);
         drop(batch);return;
     }
