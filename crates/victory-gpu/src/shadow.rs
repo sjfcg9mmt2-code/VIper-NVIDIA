@@ -103,6 +103,10 @@ pub(crate) fn piece_ledger_enabled() -> bool {
 }
 
 pub(crate) struct Shadow {
+    // Virtual binding and allocation identity are separate. Backing is
+    // still exclusively owned; sharing it requires a common write ledger.
+    backing: ShadowBacking,
+    identity: crate::umcl_shadow_v27::ViewIdentity,
     piece_epochs: Mutex<Option<Vec<PieceEpoch>>>,
     upload_progress: UploadProgress,
     // Declared shader-write plans, not a byte-level modification proof.
@@ -113,11 +117,6 @@ pub(crate) struct Shadow {
     landings: Mutex<Vec<u64>>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
-    /// The bytes of `buffer`, once asked.
-    width: std::sync::OnceLock<u64>,
-    pub(crate) buffer: ID3D12Resource,
-    data: *mut u8,
-    gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
@@ -186,6 +185,20 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+}
+
+// Resource ownership is distinct from the title's virtual span. Existing
+// callers retain their field access through Deref; no resource is cloned or
+// shared by this change, and the outer Shadow still owns its lifetime.
+pub(crate) struct ShadowBacking {
+    width: std::sync::OnceLock<u64>,
+    pub(crate) buffer: ID3D12Resource,
+    data: *mut u8,
+    gpu: u64,
+}
+impl std::ops::Deref for Shadow {
+    type Target=ShadowBacking;
+    fn deref(&self)->&Self::Target{&self.backing}
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3734,11 +3747,16 @@ fn v27_shadow_census(){
     let mut seen=std::collections::HashSet::new();
     let mut ranges=Vec::new();
     let mut logical=0u64;
+    let mut identities=Vec::new();
     let mut add=|s:&Arc<Shadow>|{
         if s.in_place()||!seen.insert(s.id()){return;}
         let (start,len)=s.span();
         if let (Ok(lo),Some(hi))=(usize::try_from(start),start.checked_add(len).and_then(|e|usize::try_from(e).ok())){
-            if lo<hi{ranges.push((lo,hi));logical=logical.saturating_add(len);}
+            if lo<hi{
+                ranges.push((lo,hi));logical=logical.saturating_add(len);
+                let class=if s.mapped{2}else if s.card.is_some(){1}else{0};
+                identities.push((s.identity,s.width(),class,s.written.load(Ordering::Relaxed)));
+            }
         }
     };
     let mut busy=0u32;
@@ -3752,6 +3770,35 @@ fn v27_shadow_census(){
         for (s,_) in map.1.values(){add(s);}
     }else{busy+=1;}
     let count=ranges.len();
+    use crate::umcl_shadow_v27::{CandidateKey,IdentityState};
+    let requests:Vec<_>=identities.iter().map(|(v,_,_,_)|(v.start,v.len)).collect();
+    let current=crate::inplace::v27_shadow_identities(&requests);
+    let mut groups=std::collections::HashMap::<CandidateKey,(usize,usize)>::new();
+    let(mut same,mut changed,mut newly_known,mut unknown)=(0usize,0usize,0usize,0usize);
+    for ((view,width,class,written),physical) in identities.into_iter().zip(current){
+        match view.classify(physical){
+            IdentityState::Same=>{
+                same+=1;
+                if let Some(physical)=physical{
+                    let group=groups.entry(CandidateKey{physical,width,class}).or_default();
+                    group.0+=1;group.1+=usize::from(written);
+                }
+            }
+            IdentityState::Changed=>changed+=1,
+            IdentityState::NewlyKnown=>newly_known+=1,
+            IdentityState::Unknown=>unknown+=1,
+        }
+    }
+    let(mut candidate_groups,mut candidate_mirrors,mut declared_written_groups,mut candidate_bytes)=(0usize,0usize,0usize,0u64);
+    for (key,(n,written)) in groups{
+        if n<2{continue;}
+        candidate_groups+=1;candidate_mirrors+=n;
+        declared_written_groups+=usize::from(written!=0);
+        candidate_bytes=candidate_bytes.saturating_add(key.width.saturating_mul((n-1) as u64));
+    }
+    tracing::info!(same,changed,newly_known,unknown,candidate_groups,candidate_mirrors,
+        declared_written_groups,candidate_bytes,busy_registries,
+        "V27 shadow backing candidates (identity only, no sharing)");
     let c=crate::umcl_shadow_v27::census(crate::inplace::physical_spans(&ranges)
         .into_iter().map(|s|s.v27_interval()).collect());
     tracing::info!(mirrors=count,logical_bytes=logical,mapped_bytes=c.mapped_bytes,
@@ -3927,16 +3974,17 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        let physical=if crate::umcl_shadow_v27::enabled(){
+            crate::inplace::v27_shadow_identities(&[(start,len)]).into_iter().next().flatten()
+        }else{None};
         Shadow {
+            backing:ShadowBacking{width:Default::default(),buffer,data,gpu},
+            identity:crate::umcl_shadow_v27::ViewIdentity{start,len,physical},
             piece_epochs: Mutex::new(None),
             upload_progress: UploadProgress::default(),
             writer_progress: UploadProgress::default(),
             landings: Mutex::default(),
             landing: Default::default(),
-            width: Default::default(),
-            buffer,
-            data,
-            gpu,
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
