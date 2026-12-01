@@ -81,10 +81,13 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
-// V27 architecture candidate: compile under tests until the physical backing
-// and submission adapters have been validated. Production path is unchanged.
-#[cfg(test)]
+// V27 ledger is available for the opt-in observational mapping adapter.
+// It does not yet control any runtime allocations or GPU submissions.
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
 mod umcl_v27;
+#[cfg(windows)]
+mod umcl_observe_v27;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
