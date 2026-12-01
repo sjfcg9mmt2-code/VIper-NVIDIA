@@ -51,6 +51,9 @@ impl WriteUnion{
     pub(crate) fn overlaps(&self,a:usize,b:usize)->bool{
         a<b&&self.0.range(..b).next_back().is_some_and(|(_,hi)|*hi>a)
     }
+    pub(crate) fn covers(&self,a:usize,b:usize)->bool{
+        a==b||(a<b&&self.0.range(..=a).next_back().is_some_and(|(_,hi)|*hi>=b))
+    }
     pub(crate) fn gaps(&self,a:usize,b:usize)->Vec<(usize,usize)>{
         if a>=b{return Vec::new();}
         let start=self.0.range(..=a).next_back().map_or(a,|(&lo,_)|lo);
@@ -259,6 +262,13 @@ pub(crate) struct CandidateKey{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn umcl_shadow_coverage_matches_no_gaps(){
+        let mut u=WriteUnion::default();
+        for (a,b) in [(1,3),(3,9),(12,19),(22,32),(29,40)]{u.insert(a,b);}
+        for a in 0..45{for b in a..45{assert_eq!(u.covers(a,b),u.gaps(a,b).is_empty());}}
+        assert!(!u.covers(5,4));
+    }
     #[test]
     fn umcl_shadow_versioned_ranges_preserve_newest_overlap(){
         let mut v=VersionedRanges::default();
