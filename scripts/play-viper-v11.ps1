@@ -8,6 +8,7 @@ param(
     [switch]$V26,
     [switch]$V27Observe,
     [switch]$V27Shadow,
+    [switch]$V27Sparse,
     [switch]$V27Reuse,
     [switch]$V27Writes,
     [switch]$V27Snapshots,
@@ -154,6 +155,8 @@ if ($V27Observe -and -not $CanonicalArena) {
 }
 $more.VICTORY_V27_OBSERVE = if ($V27Observe) { '1' } else { '0' }
 $more.VICTORY_V27_SHADOW = if ($V27Shadow) { '1' } else { '0' }
+if ($V27Sparse -and -not $V27Shadow) { throw '-V27Sparse requires -V27Shadow for its independent counters.' }
+$more.VICTORY_V27_SPARSE = if ($V27Sparse) { '1' } else { '0' }
 if ($V27Reuse -and -not $V27Shadow) { throw '-V27Reuse requires -V27Shadow.' }
 $more.VICTORY_V27_REUSE = if ($V27Reuse) { '1' } else { '0' }
 $more.VICTORY_V27_WRITES = if ($V27Writes) { '1' } else { '0' }
