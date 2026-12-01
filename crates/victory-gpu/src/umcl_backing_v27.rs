@@ -46,6 +46,10 @@ impl Ownership {
     pub(crate) fn values(&self)->impl Iterator<Item=&CanonicalArena>{self.live.values()}
     pub(crate) fn len(&self)->usize{self.live.len()}
     pub(crate) fn quarantined(&self)->usize{self.quarantined.len()}
+    // Snapshot only slot addresses; no release is permitted here.
+    pub(crate) fn retired_slots(&self)->impl Iterator<Item=(usize,usize)>+'_{
+        self.quarantined.iter().copied()
+    }
     // Reserve ownership before capture or directory publication. The slot
     // came from the legacy free list; detect a conflicting slot explicitly.
     pub(crate) fn reserve(&mut self,key:Key,at:usize,copy:usize)->bool{
