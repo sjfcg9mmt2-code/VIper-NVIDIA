@@ -24,6 +24,15 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+static V25_DESCRIPTORS: [AtomicU64; 3] = [const { AtomicU64::new(0) };3];
+pub(crate) fn v25_descriptor_log(frames: f64) {
+    if !crate::asked_for!("VICTORY_V25_DESCRIPTORS") { return; }
+    let [reused,ready,created] = V25_DESCRIPTORS.each_ref().map(|n| n.swap(0,Ordering::Relaxed));
+    tracing::info!(table_reuses_per_frame=reused as f64/frames,
+        ready_reuses_per_frame=ready as f64/frames, new_tables_per_frame=created as f64/frames,
+        "V25 descriptor table reuse census (existing identity and epoch checks)");
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -1923,18 +1932,34 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if !heaps.is_empty() {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+            if crate::asked_for!("VICTORY_V25_DESCRIPTORS") {
+                // D3D12 permits at most one of each type. Preserve their
+                // order without allocating a vector for the binding call.
+                let mut heaps = [None,None];
+                let mut n = 0;
+                for h in [view_heap,sampler_heap].into_iter().flatten() {
+                    list.keep(&h);
+                    heaps[n] = Some(h);
+                    n += 1;
+                }
+                if n != 0 {
+                    // SAFETY: an open list and shader-visible heaps.
+                    unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+                }
+            } else {
+                let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+                if let Some(h) = view_heap {
+                    list.keep(&h);
+                    heaps.push(Some(h));
+                }
+                if let Some(h) = sampler_heap {
+                    list.keep(&h);
+                    heaps.push(Some(h));
+                }
+                if !heaps.is_empty() {
+                    // SAFETY: an open list and shader-visible heaps.
+                    unsafe { l.SetDescriptorHeaps(&heaps) };
+                }
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -4650,6 +4675,9 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                if crate::asked_for!("VICTORY_V25_DESCRIPTORS") {
+                    V25_DESCRIPTORS[0].fetch_add(1,Ordering::Relaxed);
+                }
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
@@ -4660,6 +4688,9 @@ impl State {
                 {
                     if *depth {
                         TESTED_DEPTH.set((reader.3, true));
+                    }
+                    if crate::asked_for!("VICTORY_V25_DESCRIPTORS") {
+                        V25_DESCRIPTORS[1].fetch_add(1,Ordering::Relaxed);
                     }
                     made.push((slot, first * 32));
                     continue;
@@ -4709,6 +4740,9 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
+            if crate::asked_for!("VICTORY_V25_DESCRIPTORS") {
+                V25_DESCRIPTORS[2].fetch_add(1,Ordering::Relaxed);
+            }
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
