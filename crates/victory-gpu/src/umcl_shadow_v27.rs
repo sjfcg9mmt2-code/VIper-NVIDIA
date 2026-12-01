@@ -208,6 +208,83 @@ pub(crate) struct CandidateKey{
 mod tests{
     use super::*;
     #[test]
+    #[ignore = "isolated benchmark"]
+    fn umcl_shadow_cross_address_benchmark(){
+        const SIZE:usize=1<<20;
+        const ALIASES:usize=8;
+        const ROUNDS:usize=20000;
+        let physical=PhysicalRange::new(1,0,SIZE as u64).unwrap();
+        let views:Vec<_>=(0..ALIASES).map(|i|ViewIdentity{
+            start:(i as u64+1)*(SIZE as u64),len:SIZE as u64,physical:Some(physical)
+        }).collect();
+        let mut results=Vec::new();
+        for canonical in [false,true]{
+            let began=std::time::Instant::now();
+            let mut copies=vec![vec![0u8;SIZE];if canonical{1}else{ALIASES}];
+            let mut checksum=0u64;
+            for i in 0..ROUNDS{
+                let at=(i*4093)%(SIZE-64);
+                let v=views[i%ALIASES];
+                let offset=backing_offset(v,physical,v.start+at as u64,64).unwrap() as usize;
+                for data in &mut copies{data[offset..offset+64].fill(i as u8);}
+                let index=if canonical{0}else{(i+1)%ALIASES};
+                checksum+=copies[index][offset..offset+64].iter().map(|&b|b as u64).sum::<u64>();
+            }
+            assert!(copies.iter().all(|v|v==&copies[0]));
+            let final_bytes=copies[0].clone();
+            results.push((began.elapsed().as_secs_f64()*1000.,copies.len()*SIZE,checksum,final_bytes));
+        }
+        assert_eq!(results[0].2,results[1].2);
+        assert_eq!(results[0].3,results[1].3);
+        println!("BENCH 4G independent_mirror_ms={:.3} canonical_ms={:.3} mirror_bytes={} canonical_bytes={} verified_checksum={}",
+            results[0].0,results[1].0,results[0].1,results[1].1,results[0].2);
+    }
+    #[test]
+    #[ignore = "isolated benchmark"]
+    fn umcl_shadow_ownership_benchmark(){
+        // An explicit simulated fence workload, not a D3D12 GPU benchmark.
+        use crate::umcl_v27::{Ledger,Access,Side,Fence,PAGE};
+        const ROUNDS:u64=4096;
+        let mut ledger=Ledger::new(PAGE,PAGE);
+        ledger.map_range(PAGE,PAGE,Side::Host).unwrap();
+        ledger.alias(PAGE,2*PAGE).unwrap();
+        let mut results=Vec::new();
+        for versioned in [false,true]{
+            let mut host=vec![0u8;PAGE as usize];
+            let mut device=vec![0u8;PAGE as usize];
+            let mut copied=0u64;
+            let began=std::time::Instant::now();
+            for i in 1..=ROUNDS{
+                let at=(i as usize*97)%(PAGE as usize-64);
+                let alias=if i%2==0{PAGE}else{2*PAGE};
+                if versioned{
+                    let ticket=ledger.plan(alias,Access::Write(Side::Host)).unwrap();
+                    let fence=Fence{queue:1,value:i};
+                    host[at..at+64].fill(i as u8);
+                    ledger.submitted(ticket,fence).unwrap();
+                    ledger.complete(ticket,fence).unwrap();
+                    let ticket=ledger.plan(alias,Access::CopyTo(Side::Device)).unwrap();
+                    let fence=Fence{queue:2,value:i};
+                    // Both arrays start identical; only this proven dirty
+                    // span changed. Complete only after the simulated copy.
+                    device[at..at+64].copy_from_slice(&host[at..at+64]);copied+=64;
+                    ledger.submitted(ticket,fence).unwrap();
+                    ledger.complete(ticket,fence).unwrap();
+                }else{
+                    host[at..at+64].fill(i as u8);
+                    device.copy_from_slice(&host);copied+=PAGE;
+                }
+                assert_eq!(host[at],device[at]);
+                std::hint::black_box(&device);
+            }
+            assert_eq!(host,device);
+            results.push((began.elapsed().as_secs_f64()*1000.,copied,device));
+        }
+        assert_eq!(results[0].2,results[1].2);
+        println!("BENCH 4J full_copy_ms={:.3} versioned_dirty_ms={:.3} full_bytes={} dirty_bytes={} verified_rounds={}",
+            results[0].0,results[1].0,results[0].1,results[1].1,ROUNDS);
+    }
+    #[test]
     fn umcl_shadow_cross_address_offset_and_generation(){
         let backing=PhysicalRange::new(7,100,1024).unwrap();
         let view=ViewIdentity{start:0x10000,len:256,physical:PhysicalRange::new(7,200,256)};
