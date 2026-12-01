@@ -107,6 +107,7 @@ pub(crate) struct Shadow {
     // still exclusively owned; sharing it requires a common write ledger.
     backing: ShadowBacking,
     identity: crate::umcl_shadow_v27::ViewIdentity,
+    identity_epoch: u64,
     piece_epochs: Mutex<Option<Vec<PieceEpoch>>>,
     upload_progress: UploadProgress,
     // Declared shader-write plans, not a byte-level modification proof.
@@ -132,7 +133,7 @@ pub(crate) struct Shadow {
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
-    pending: Mutex<Vec<(usize, usize)>>,
+    pending: Mutex<PendingWrites>,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -199,6 +200,42 @@ pub(crate) struct ShadowBacking {
 impl std::ops::Deref for Shadow {
     type Target=ShadowBacking;
     fn deref(&self)->&Self::Target{&self.backing}
+}
+
+// The vector remains the authoritative set of exact flight declarations.
+// The interval index is updated under the same lock, never used for freeing
+// a declaration. Preserve legacy behaviour on degenerate ranges.
+#[derive(Default)]
+struct PendingWrites{
+    ranges:Vec<(usize,usize)>,
+    union:crate::umcl_shadow_v27::WriteUnion,
+    degenerate:usize,
+}
+impl std::ops::Deref for PendingWrites{
+    type Target=[(usize,usize)];
+    fn deref(&self)->&Self::Target{&self.ranges}
+}
+impl PendingWrites{
+    fn push(&mut self,r:(usize,usize)){
+        self.ranges.push(r);
+        if crate::umcl_shadow_v27::writes_enabled(){
+            if r.0>=r.1{self.degenerate+=1;}else{self.union.insert(r.0,r.1);}
+        }
+    }
+    fn retain(&mut self,f:impl FnMut(&(usize,usize))->bool){
+        self.ranges.retain(f);
+        if crate::umcl_shadow_v27::writes_enabled(){
+            self.union.rebuild(&self.ranges);
+            self.degenerate=self.ranges.iter().filter(|&&(a,b)|a>=b).count();
+        }
+    }
+    fn indexed(&self)->bool{
+        crate::umcl_shadow_v27::writes_enabled()&&self.degenerate==0
+    }
+    fn overlaps(&self,a:usize,b:usize)->bool{
+        if self.indexed()&&a<b{self.union.overlaps(a,b)}
+        else{self.ranges.iter().any(|&(lo,hi)|lo<b&&hi>a)}
+    }
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3737,6 +3774,8 @@ pub(crate) fn window_use() -> [u64; 8] {
 // Registry census only; no ownership or residency inference from overlap.
 // Take registry metadata separately and release each lock before resolving
 // mappings. The sample is deliberately non-atomic with concurrent remaps.
+static V27_REUSE:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
+
 fn v27_shadow_census(){
     if !crate::umcl_shadow_v27::enabled(){return;}
     static LAST:AtomicU64=AtomicU64::new(0);
@@ -3770,6 +3809,9 @@ fn v27_shadow_census(){
         for (s,_) in map.1.values(){add(s);}
     }else{busy+=1;}
     let count=ranges.len();
+    tracing::info!(reused=V27_REUSE[0].load(Ordering::Relaxed),
+        avoided_width_bytes=V27_REUSE[1].load(Ordering::Relaxed),
+        "V27 same-view shadow reuse (cumulative)");
     use crate::umcl_shadow_v27::{CandidateKey,IdentityState};
     let requests:Vec<_>=identities.iter().map(|(v,_,_,_)|(v.start,v.len)).collect();
     let current=crate::inplace::v27_shadow_identities(&requests);
@@ -3974,12 +4016,14 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
-        let physical=if crate::umcl_shadow_v27::enabled(){
-            crate::inplace::v27_shadow_identities(&[(start,len)]).into_iter().next().flatten()
-        }else{None};
+        let (identity_epoch,physical)=if crate::umcl_shadow_v27::enabled(){
+            let (epoch,identities)=crate::inplace::v27_shadow_identity_stamp(&[(start,len)]);
+            (epoch,identities.into_iter().next().flatten())
+        }else{(0,None)};
         Shadow {
             backing:ShadowBacking{width:Default::default(),buffer,data,gpu},
             identity:crate::umcl_shadow_v27::ViewIdentity{start,len,physical},
+            identity_epoch,
             piece_epochs: Mutex::new(None),
             upload_progress: UploadProgress::default(),
             writer_progress: UploadProgress::default(),
@@ -4108,7 +4152,12 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let parts = if crate::umcl_shadow_v27::enabled() {
+        let parts = if pending.indexed() {
+            let (lo,hi)=self.inside(address,len);
+            let base=self.start as usize;
+            pending.union.gaps(base+lo,base+hi).into_iter()
+                .map(|(a,b)|(a-base,b-base)).collect()
+        } else if crate::umcl_shadow_v27::enabled() {
             crate::umcl_shadow_v27::uncovered(self.inside(address, len),
                 pending.iter().map(|&(a,e)| self.inside(a,e-a)))
         } else {
@@ -4487,7 +4536,7 @@ impl Shadow {
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).overlaps(from,to)
     }
 
     // A single lock per copy, with the same half-open overlap predicate
@@ -4498,7 +4547,9 @@ impl Shadow {
         // callers and unsorted ranges still use the original predicate.
         let indexed = indexed_pending() && searchable_intervals(intervals);
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending_overlap(&pending, intervals, indexed)
+        if pending.indexed()&&intervals.iter().all(|&(a,b)|a<b){
+            intervals.iter().any(|&(a,b)|pending.union.overlaps(a,b))
+        }else{pending_overlap(&pending, intervals, indexed)}
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -6164,6 +6215,35 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
+    // Reuse only an existing registered mirror for the identical virtual
+    // span, backed by the same currently registered section interval and
+    // mapping epoch. Never reuse an unregistered or differently based view.
+    if crate::umcl_shadow_v27::enabled()&&crate::umcl_shadow_v27::reuse_enabled(){
+        let entry=map.get(&key)?;
+        if entry.shadow.is_none(){
+            let len=entry.end-key.0;
+            let (epoch,identities)=crate::inplace::v27_shadow_identity_stamp(&[(key.0,len)]);
+            let view=crate::umcl_shadow_v27::ViewIdentity{
+                start:key.0,len,physical:identities.into_iter().next().flatten()
+            };
+            if view.physical.is_some(){
+                let size=len.next_multiple_of(1<<16);
+                let reused=map.range((key.0,0)..=(key.0,usize::MAX))
+                    .filter_map(|(_,entry)|entry.shadow.as_ref())
+                    .find(|s|crate::umcl_shadow_v27::reusable(
+                        s.identity,view,s.identity_epoch,epoch,s.width(),size,
+                        !s.window&&!s.in_place()&&!s.mapped&&s.card.is_none()
+                            &&!s.changes_only.load(Ordering::Relaxed)))
+                    .cloned();
+                if let Some(shadow)=reused{
+                    map.get_mut(&key)?.shadow=Some(shadow.clone());
+                    V27_REUSE[0].fetch_add(1,Ordering::Relaxed);
+                    V27_REUSE[1].fetch_add(size,Ordering::Relaxed);
+                    return Some(shadow);
+                }
+            }
+        }
+    }
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
