@@ -1652,7 +1652,13 @@ static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 fn pooled(n: usize) -> Vec<u8> {
     let found = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if indexed_snapshots() {
+        if crate::umcl_shadow_v27::snapshots_enabled(){
+            let most=crate::umcl_shadow_v27::snapshot_fit(n);
+            let fit=pool.iter().enumerate()
+                .filter(|(_,v)|v.capacity()>=n&&v.capacity()<=most)
+                .min_by_key(|(_,v)|v.capacity()).map(|(i,_)|i);
+            fit.map(|i|pool.remove(i))
+        } else if indexed_snapshots() {
             take_snapshot(&mut pool, n)
         } else {
             let most = n.saturating_mul(4).max(1 << 20);
@@ -1728,9 +1734,56 @@ fn v25_trim_snapshots(pool: &mut Vec<Vec<u8>>, limit: usize) -> Vec<Vec<u8>> {
     gone
 }
 
+// Only fully retired CPU vectors enter this worker. Its queue has a
+// strict aggregate capacity limit including the batch currently dropping.
+// Pressure and queue saturation fall back to synchronous disposal.
+static V27_DROP_BYTES:AtomicU64=AtomicU64::new(0);
+static V27_DROP_STATS:[AtomicU64;3]=[const{AtomicU64::new(0)};3];
+const V27_DROP_MAX:u64=64<<20;
+fn v27_drop_worker()->Option<&'static std::sync::mpsc::SyncSender<(u64,Vec<Vec<u8>>)>>{
+    static WORKER:std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<(u64,Vec<Vec<u8>>)>>> = std::sync::OnceLock::new();
+    WORKER.get_or_init(||{
+        let (tx,rx)=std::sync::mpsc::sync_channel::<(u64,Vec<Vec<u8>>)>(2);
+        std::thread::Builder::new().name("v27-snapshot-retire".into()).spawn(move||{
+            while let Ok((bytes,batch))=rx.recv(){
+                drop(batch);
+                V27_DROP_BYTES.fetch_sub(bytes,Ordering::AcqRel);
+                V27_DROP_STATS[1].fetch_add(bytes,Ordering::Relaxed);
+            }
+        }).ok().map(|_|tx)
+    }).as_ref()
+}
+fn v27_dispose_snapshots(batch:Vec<Vec<u8>>){
+    if batch.is_empty(){return;}
+    if !crate::umcl_shadow_v27::retire_enabled()||crate::residency::pressured(){
+        drop(batch);return;
+    }
+    let bytes=batch.iter().fold(0u64,|sum,v|sum.saturating_add(v.capacity() as u64));
+    let Some(tx)=v27_drop_worker() else{drop(batch);return;};
+    if V27_DROP_BYTES.fetch_update(Ordering::AcqRel,Ordering::Acquire,
+        |n|n.checked_add(bytes).filter(|&end|end<=V27_DROP_MAX)).is_err(){
+        V27_DROP_STATS[2].fetch_add(bytes,Ordering::Relaxed);
+        drop(batch);return;
+    }
+    match tx.try_send((bytes,batch)){
+        Ok(())=>{V27_DROP_STATS[0].fetch_add(bytes,Ordering::Relaxed);}
+        Err(std::sync::mpsc::TrySendError::Full((bytes,batch))|
+            std::sync::mpsc::TrySendError::Disconnected((bytes,batch)))=>{
+            V27_DROP_BYTES.fetch_sub(bytes,Ordering::AcqRel);
+            V27_DROP_STATS[2].fetch_add(bytes,Ordering::Relaxed);
+            drop(batch);
+        }
+    }
+}
+fn v27_snapshot_limit()->usize{
+    crate::umcl_shadow_v27::snapshot_budget(crate::residency::headroom(),crate::residency::pressured())
+}
 pub(crate) fn trim_snapshot_pool() {
-    if !crate::asked_for!("VICTORY_V25_MEMORY") { return; }
-    let limit = v25_snapshot_limit(crate::residency::headroom(), crate::residency::pressured());
+    let candidate=crate::umcl_shadow_v27::snapshots_enabled();
+    if !candidate&&!crate::asked_for!("VICTORY_V25_MEMORY") { return; }
+    let limit = if candidate{v27_snapshot_limit()}else{
+        v25_snapshot_limit(crate::residency::headroom(), crate::residency::pressured())
+    };
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         v25_trim_snapshots(&mut pool, limit)
@@ -1739,7 +1792,7 @@ pub(crate) fn trim_snapshot_pool() {
         let bytes = gone.iter().map(|b| b.capacity()).sum::<usize>();
         tracing::info!(bytes, limit, "V25 idle CPU snapshots trimmed");
     }
-    drop(gone);
+    v27_dispose_snapshots(gone);
 }
 
 #[cfg(test)]
@@ -1763,13 +1816,16 @@ fn give_back(v: Vec<u8>) {
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     }
-    if crate::asked_for!("VICTORY_V25_MEMORY") {
-        let limit = v25_snapshot_limit(crate::residency::headroom(), crate::residency::pressured());
+    let candidate=crate::umcl_shadow_v27::snapshots_enabled();
+    if candidate||crate::asked_for!("VICTORY_V25_MEMORY") {
+        let limit = if candidate{v27_snapshot_limit()}else{
+            v25_snapshot_limit(crate::residency::headroom(), crate::residency::pressured())
+        };
         let mut gone = v25_trim_snapshots(&mut pool, limit);
         let kept = pool.len().min(snapshots_kept());
         gone.extend(pool.split_off(kept));
         drop(pool);
-        drop(gone);
+        v27_dispose_snapshots(gone);
         return;
     }
     let (mut kept, mut total) = (0, 0usize);
@@ -1783,7 +1839,7 @@ fn give_back(v: Vec<u8>) {
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
-    drop(gone);
+    v27_dispose_snapshots(gone);
 }
 
 #[derive(Default)]
@@ -3809,6 +3865,14 @@ fn v27_shadow_census(){
         for (s,_) in map.1.values(){add(s);}
     }else{busy+=1;}
     let count=ranges.len();
+    if crate::umcl_shadow_v27::snapshots_enabled()||crate::umcl_shadow_v27::retire_enabled(){
+        let idle_bytes=POOL.try_lock().ok().map(|p|p.iter().fold(0u64,|sum,v|sum.saturating_add(v.capacity() as u64)));
+        tracing::info!(?idle_bytes,retired_queued_bytes=V27_DROP_BYTES.load(Ordering::Relaxed),
+            dispatched_bytes=V27_DROP_STATS[0].load(Ordering::Relaxed),
+            released_bytes=V27_DROP_STATS[1].load(Ordering::Relaxed),
+            inline_fallback_bytes=V27_DROP_STATS[2].load(Ordering::Relaxed),
+            "V27 retired snapshot pool");
+    }
     tracing::info!(reused=V27_REUSE[0].load(Ordering::Relaxed),
         avoided_width_bytes=V27_REUSE[1].load(Ordering::Relaxed),
         "V27 same-view shadow reuse (cumulative)");
