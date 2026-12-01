@@ -47,3 +47,10 @@ Run from the repository root on Windows:
     cargo test -p victory-gpu --lib umcl_ -- --nocapture
 
 Expected: 17 candidate tests (15 stage 2 plus 2 observer tests). For a subsequent real-title diagnostic run set VICTORY_V27_OBSERVE=1 in the process environment before starting the existing launcher. Look for "V27 section mapping observer" and "V27 observer stopped" messages. Disable by unsetting the variable before launch. A skipped count means coverage is incomplete, not a successful observation of those mappings.
+
+
+## Stage 3b — canonical page lookup
+
+Stage 3a's Windows candidate tests were reported as 18 passing. Stage 3b adds stable ledger physical IDs and a reverse map to the legacy section-generation/offset identity ABI. The actual canonical_page entry point used by memory.rs now calls this resolver while VIEWS is held. With VICTORY_V27_OBSERVE=1, it compares the new result to the legacy result and returns the candidate only on agreement. Unknown/uncovered mappings retain the legacy result. Any mismatch disables observation for the remainder of the process. No change to invalidation, ownership, allocation or fence logic yet.
+
+Run cargo test -p victory-gpu --lib umcl_ -- --nocapture (one additional explicit candidate test versus stage 3a). Then a diagnostic title run with VICTORY_V27_OBSERVE=1 should produce "V27 canonical identity lookup" counters (verified and uncovered) alongside the existing mapping counters. Absence of verified lookups is not evidence of parity. A "V27 observer stopped" line blocks promotion. Diagnostic timings are not performance benchmarks. No requirement to run the standalone hardware harness again unless its code changes.
