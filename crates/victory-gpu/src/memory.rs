@@ -1374,6 +1374,7 @@ pub(crate) fn ready(
     // may run after this one's (structures unpacked from zeros, and then
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
+    list.note_v27_directory();
     let first_read = list.first_use(DIRECTORY_READ);
     if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
         m.bring_up(list);
