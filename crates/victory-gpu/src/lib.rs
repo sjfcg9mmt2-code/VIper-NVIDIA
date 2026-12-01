@@ -91,6 +91,8 @@ mod umcl_observe_v27;
 #[cfg(any(windows, test))]
 mod umcl_backing_v27;
 #[cfg(windows)]
+mod umcl_retire_v27;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
