@@ -5,6 +5,8 @@ param(
     [ValidateSet('0','1')][string]$Umcl = '0',
     [switch]$V24,
     [switch]$V25,
+    [switch]$V26,
+    [ValidateSet('Ownership')][string[]]$DisableV26 = @(),
     [switch]$GpuPassProfile,
     [ValidateSet('Memory','Migration','Ownership','Refresh','Readback','Upload','Barriers','Submission','Descriptors','Indirect','Profile','Lighting')][string[]]$DisableV25 = @(),
     [switch]$CanonicalArena,
@@ -143,6 +145,10 @@ if ($V25 -and (-not $V24 -or $Umcl -ne '1')) { throw '-V25 requires -V24 -Umcl 1
 foreach ($feature in @('Memory','Migration','Ownership','Refresh','Readback','Upload','Barriers','Submission','Descriptors','Indirect','Profile','Lighting')) {
     $more[('VICTORY_V25_' + $feature.ToUpperInvariant())] = if ($V25 -and $feature -notin $DisableV25) { '1' } else { '0' }
 }
+if ($V26 -and (-not $V25 -or 'CanonicalOwnership' -in $DisableV24 -or 'Ownership' -in $DisableV25)) {
+    throw '-V26 requires -V25 with V24 CanonicalOwnership and V25 Ownership enabled.'
+}
+$more.VICTORY_V26_OWNERSHIP = if ($V26 -and 'Ownership' -notin $DisableV26) { '1' } else { '0' }
 if ($GpuPassProfile) {
     # Existing per-command GPU timestamp profiler. It serialises lists and
     # enables DRED markers: not a comparable FPS run.
