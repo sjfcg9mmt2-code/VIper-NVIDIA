@@ -717,7 +717,9 @@ fn canonical_page_in(v: &Views, at: usize) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn canonical_page(at: usize) -> Option<(u64, u64)> {
-    canonical_page_in(&views(), at)
+    let v = views();
+    let legacy = canonical_page_in(&v, at);
+    crate::umcl_observe_v27::canonical_page(at, legacy)
 }
 
 /// Check every published canonical directory entry against one coherent
