@@ -10311,6 +10311,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
+        crate::texture::v26_stream_line(frames);
         card_clock_line(frames, ms);
         two_queues::line(frames);
         spans::line(frames);
