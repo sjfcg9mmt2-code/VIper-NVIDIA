@@ -111,6 +111,7 @@ pub(super) struct Memory {
     data: usize,
     size: u64,
     migration: Option<Migration>,
+    graphics_fence: Option<u64>,
 }
 
 // The private submission snapshot has no guest aliases and is immutable
@@ -131,6 +132,35 @@ struct Migration {
 unsafe impl Send for Migration {}
 
 const MIGRATION_SLOTS: u64 = 2;
+fn v27_gpu_pool()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_V27_GPU_POOL").is_some_and(|v|v=="1"))
+}
+static V27_POOL:[std::sync::atomic::AtomicU64;6]=[const{std::sync::atomic::AtomicU64::new(0)};6];
+// Private upload buffers may be sized more closely to actual use. The
+// existing committed-resource allocator remains the fallback.
+fn v27_upload_capacity(size:u64)->Option<u64>{
+    size.max(256<<10).checked_next_power_of_two()
+}
+fn v27_fence_pass(required:Option<u64>,completed:u64)->bool{
+    required.is_some_and(|v|v!=0&&v!=u64::MAX&&completed!=u64::MAX&&completed>=v)
+}
+impl Memory{
+    pub(super) fn stamp_graphics(&mut self,value:Option<u64>){
+        if v27_gpu_pool(){self.graphics_fence=value;}
+    }
+}
+#[test]
+fn umcl_v27_pool_capacity_and_fence(){
+    assert_eq!(v27_upload_capacity(1),Some(256<<10));
+    assert_eq!(v27_upload_capacity((1<<20)+1),Some(2<<20));
+    assert_eq!(v27_upload_capacity(u64::MAX),None);
+    assert!(!v27_fence_pass(None,10));
+    assert!(!v27_fence_pass(Some(10),9));
+    assert!(!v27_fence_pass(Some(10),u64::MAX));
+    assert!(!v27_fence_pass(Some(0),10));
+    assert!(v27_fence_pass(Some(10),10));
+}
 static MIGRATION_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MIGRATION_SPARE: Mutex<Vec<Migration>> = Mutex::new(Vec::new());
 
@@ -287,6 +317,9 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
     let normal = if on_card() { 256 << 20 } else { 768 << 20 };
+    if v27_gpu_pool(){
+        return v25_spare_limit(normal.min(256<<20),crate::residency::headroom(),crate::residency::pressured());
+    }
     static V24: OnceLock<bool> = OnceLock::new();
     let enabled = *V24.get_or_init(|| std::env::var_os("VICTORY_V24_MEMORY_PRESSURE").is_some_and(|v| v == "1"));
     if crate::asked_for!("VICTORY_V25_MEMORY") {
@@ -317,7 +350,7 @@ fn v25_trim_spare(spare: &mut Vec<Memory>, limit: u64) -> Vec<Memory> {
 }
 
 pub(super) fn trim_idle() {
-    if !crate::asked_for!("VICTORY_V25_MEMORY") { return; }
+    if !crate::asked_for!("VICTORY_V25_MEMORY")&&!v27_gpu_pool() { return; }
     let gone = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         v25_trim_spare(&mut spare, kept())
@@ -365,28 +398,58 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+            let mut m=spare.swap_remove(i);
+            m.graphics_fence=None;
+            if v27_gpu_pool(){
+                V27_POOL[0].fetch_add(1,Ordering::Relaxed);
+                V27_POOL[1].fetch_add(m.size,Ordering::Relaxed);
+            }
+            return Some(m);
         }
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = if v27_gpu_pool(){v27_upload_capacity(size)?}else{size.max(8 << 20).next_power_of_two()};
+    let began=std::time::Instant::now();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
+    if v27_gpu_pool(){
+        V27_POOL[2].fetch_add(1,Ordering::Relaxed);
+        V27_POOL[3].fetch_add(began.elapsed().as_nanos() as u64,Ordering::Relaxed);
+    }
     Some(Memory {
         buffer,
         data: data as usize,
         size,
         migration: None,
+        graphics_fence: None,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(mut memory: Memory) {
+pub(super) fn give_back(host:&Host,mut memory: Memory) {
+    if v27_gpu_pool(){
+        // The existing card_done path guarantees CPU readback/landing
+        // completion. Independently require actual completion of the
+        // graphics fence stamped on this submission and its copy fence.
+        let direct=unsafe{host.fence.GetCompletedValue()};
+        let copy_ok=memory.migration.as_ref().is_none_or(|slot|
+            v27_fence_pass(Some(slot.value),unsafe{slot.fence.GetCompletedValue()}));
+        if !v27_fence_pass(memory.graphics_fence,direct)||!copy_ok{
+            V27_POOL[5].fetch_add(1,Ordering::Relaxed);
+            tracing::error!(required=?memory.graphics_fence,direct,copy_ok,
+                "V27 private upload pool retirement proof failed");
+            // Do not reuse or release GPU-visible storage after failed proof.
+            std::mem::forget(memory);
+            fail(format_args!("V27 private upload retirement proof failed"));
+        }
+        V27_POOL[4].fetch_add(1,Ordering::Relaxed);
+        memory.graphics_fence=None;
+    }
     // Graphics completion implies copy completion (the queue waited on it).
     if let Some(slot) = memory.migration.take() {
         let mut pool = MIGRATION_SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,7 +461,7 @@ pub(super) fn give_back(mut memory: Memory) {
     }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    if crate::asked_for!("VICTORY_V25_MEMORY") {
+    if crate::asked_for!("VICTORY_V25_MEMORY")||v27_gpu_pool() {
         let gone = v25_trim_spare(&mut spare, kept());
         drop(spare);
         drop(gone);
@@ -469,6 +532,12 @@ static V21_OVERLAP_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static V25_SEND: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 pub(super) fn v25_log(frames: f64) {
+    if v27_gpu_pool(){
+        let [reused,reused_capacity,allocated,allocation_ns,retired,proof_failures]=
+            V27_POOL.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+        tracing::info!(reused,reused_capacity,allocated,allocation_ns,retired,proof_failures,
+            "V27 private GPU upload pool (since last frame report)");
+    }
     if !crate::asked_for!("VICTORY_V25_UPLOAD") { return; }
     let [before,after,ready,waited] = V25_SEND.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
     tracing::info!(bulk_regions_per_frame=before as f64/frames, bulk_commands_per_frame=after as f64/frames,
