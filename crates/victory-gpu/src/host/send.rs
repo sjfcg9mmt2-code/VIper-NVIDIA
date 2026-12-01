@@ -553,23 +553,29 @@ fn canonical_snapshot_enabled() -> bool {
 
 type CanonicalKey = (u64, u64, usize);
 struct SnapshotAliases {
-    candidates: std::collections::BTreeMap<CanonicalKey, (usize, u64)>,
+    candidates: std::collections::BTreeMap<CanonicalKey, Vec<(usize, u64)>>,
     lookups: usize,
     remaining: usize,
     saved: u64,
+    multiple: bool,
 }
 
 impl SnapshotAliases {
     fn new() -> Self {
+        Self::with_versions(crate::asked_for!("VICTORY_V26_SNAPSHOT"))
+    }
+
+    fn with_versions(multiple: bool) -> Self {
         Self { candidates: Default::default(), lookups: CANONICAL_LOOKUPS,
-            remaining: CANONICAL_COMPARE_BUDGET, saved: 0 }
+            remaining: CANONICAL_COMPARE_BUDGET, saved: 0, multiple }
     }
 
     // SAFETY: both source ranges are initialized and held stable for the
     // same duration as the ordinary snapshot preparation copies.
     unsafe fn reuse(&mut self, key: CanonicalKey, source: usize, next: u64) -> Option<u64> {
         let n = key.2;
-        if let Some(&(old, offset)) = self.candidates.get(&key) {
+        let versions = self.candidates.entry(key).or_default();
+        for &(old, offset) in versions.iter() {
             if n > self.remaining { return None; }
             self.remaining -= n;
             let equal = unsafe {
@@ -580,14 +586,45 @@ impl SnapshotAliases {
                 self.saved += n as u64;
                 return Some(offset);
             }
-        } else {
-            self.candidates.insert(key, (source, next));
         }
+        // A different byte version of a physical range is not equivalent.
+        // Keep a bounded number of already-planned immutable snapshots so
+        // a later alias can match the correct version, not just the first.
+        let limit = if self.multiple { 4 } else { 1 };
+        if versions.len() < limit { versions.push((source, next)); }
         None
     }
 }
 
 
+
+#[cfg(test)]
+#[test]
+fn v26_snapshot_versions_require_exact_bytes_and_keep_compare_budget() {
+    let a = [1u8; 32];
+    let b = [2u8; 32];
+    let c = [3u8; 32];
+    let key = (7, 0, a.len());
+    let mut legacy = SnapshotAliases::with_versions(false);
+    let mut current = SnapshotAliases::with_versions(true);
+    for cache in [&mut legacy, &mut current] {
+        unsafe {
+            assert_eq!(cache.reuse(key, a.as_ptr() as usize, 0), None);
+            assert_eq!(cache.reuse(key, b.as_ptr() as usize, 32), None);
+        }
+    }
+    unsafe {
+        assert_eq!(legacy.reuse(key, b.as_ptr() as usize, 64), None);
+        assert_eq!(current.reuse(key, b.as_ptr() as usize, 64), Some(32));
+        assert_eq!(current.reuse(key, a.as_ptr() as usize, 96), Some(0));
+        assert_eq!(current.reuse(key, c.as_ptr() as usize, 128), None);
+        assert_eq!(current.reuse((8, 0, 32), a.as_ptr() as usize, 160), None);
+        current.remaining = 31;
+        assert_eq!(current.reuse(key, a.as_ptr() as usize, 192), None);
+    }
+    assert_eq!(current.saved, 64);
+    assert_eq!(current.remaining, 31);
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -643,6 +680,15 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut memory = memory(host, at)?;
     // Only unique destinations enter the parallel copier.
     for (_, to, _) in &mut moves { *to += memory.data; }
+    if let Some(aliases) = aliases.as_ref().filter(|a| a.multiple) {
+        static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = ROUND.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if count.is_power_of_two() {
+            tracing::info!(count, saved = aliases.saved,
+                compared = CANONICAL_COMPARE_BUDGET - aliases.remaining,
+                keys = aliases.candidates.len(), "V26 immutable snapshot version reuse");
+        }
+    }
     if let Some(aliases) = aliases.filter(|a| a.saved != 0) {
         static SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let total = SAVED.fetch_add(aliases.saved, Ordering::Relaxed) + aliases.saved;
