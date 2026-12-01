@@ -5400,7 +5400,7 @@ impl Host {
             looks.read();
         }
         if let Some(memory) = plan.sends {
-            send::give_back(memory);
+            send::give_back(self,memory);
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -6763,7 +6763,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown);
+        let mut card = self.card_before(&declared, &picked, flown);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -6830,6 +6830,9 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             crate::umcl_retire_v27::signal(*submitted, signalled.is_ok());
+            if let Some(memory)=card.as_mut().and_then(|c|c.sends.as_mut()){
+                memory.stamp_graphics(signalled.is_ok().then_some(*submitted));
+            }
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -6880,6 +6883,9 @@ impl Host {
                 self.card_sent();
                 let signal = self.queue.Signal(&self.fence, *submitted);
                 crate::umcl_retire_v27::signal(*submitted, signal.is_ok());
+                if let Some(memory)=card.as_mut().and_then(|c|c.sends.as_mut()){
+                    memory.stamp_graphics(signal.is_ok().then_some(*submitted));
+                }
                 let waited = signal.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
