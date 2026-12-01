@@ -157,6 +157,44 @@ impl ViewIdentity{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum IdentityState{Same,Changed,NewlyKnown,Unknown}
 
+// Prototype offset-aware binding: virtual bases need not match. The
+// complete requested interval must fit both the view and the backing.
+// The caller separately establishes access/version/retirement authority.
+pub(crate) fn backing_offset(view:ViewIdentity,backing:PhysicalRange,address:u64,len:u64)->Option<u64>{
+    let physical=view.physical?;
+    if physical.len!=view.len||len==0{return None;}
+    let delta=address.checked_sub(view.start)?;
+    if delta.checked_add(len)?>view.len{return None;}
+    let requested=PhysicalRange::new(physical.generation,physical.offset.checked_add(delta)?,len)?;
+    if !backing.contains(requested){return None;}
+    requested.offset.checked_sub(backing.offset)
+}
+
+// Separate proof per queue. Missing evidence, failed signals and device
+// removal permanently prevent reuse of a submitted lease.
+#[derive(Default)]
+pub(crate) struct QueueProof{
+    required:std::collections::BTreeMap<u64,u64>,
+    completed:std::collections::BTreeMap<u64,u64>,
+    failed:bool,
+    sealed:bool,
+}
+impl QueueProof{
+    pub(crate) fn require(&mut self,queue:u64,value:u64)->bool{
+        if self.sealed||value==0||value==u64::MAX{self.failed=true;return false;}
+        let v=self.required.entry(queue).or_default();*v=(*v).max(value);true
+    }
+    pub(crate) fn complete(&mut self,queue:u64,value:u64){
+        let v=self.completed.entry(queue).or_default();
+        if value==u64::MAX||value<*v{self.failed=true;}else{*v=value;}
+    }
+    pub(crate) fn seal(&mut self){self.sealed=true;}
+    pub(crate) fn retired(&self)->bool{
+        self.sealed&&!self.failed&&!self.required.is_empty()&&self.required.iter()
+            .all(|(q,v)|self.completed.get(q).is_some_and(|c|c>=v))
+    }
+}
+
 // Reuse is a later ownership decision, never a consequence of key equality.
 // Count only equal physical intervals and equal host resource width/class.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
@@ -169,6 +207,28 @@ pub(crate) struct CandidateKey{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn umcl_shadow_cross_address_offset_and_generation(){
+        let backing=PhysicalRange::new(7,100,1024).unwrap();
+        let view=ViewIdentity{start:0x10000,len:256,physical:PhysicalRange::new(7,200,256)};
+        let alias=ViewIdentity{start:0x20000,..view};
+        assert_eq!(backing_offset(view,backing,0x10008,16),Some(108));
+        assert_eq!(backing_offset(alias,backing,0x20008,16),Some(108));
+        assert_eq!(backing_offset(alias,backing,0x200ff,2),None);
+        assert_eq!(backing_offset(alias,PhysicalRange::new(8,100,1024).unwrap(),0x20008,16),None);
+        assert_eq!(backing_offset(alias,backing,0x1ffff,16),None);
+    }
+    #[test]
+    fn umcl_shadow_queue_proof_requires_all_queues_and_seal(){
+        let mut p=QueueProof::default();
+        assert!(p.require(1,10));assert!(p.require(2,4));assert!(p.require(1,12));
+        p.complete(1,12);p.complete(2,3);
+        assert!(!p.retired());p.seal();assert!(!p.retired());
+        p.complete(2,4);assert!(p.retired());
+        p.complete(1,u64::MAX);assert!(!p.retired());
+        let mut p=QueueProof::default();p.seal();assert!(!p.retired());
+        assert!(!p.require(1,1));assert!(!p.retired());
+    }
     #[test]
     fn umcl_shadow_retired_budget_concurrent_admission(){
         use std::sync::atomic::{AtomicU64,Ordering};
