@@ -551,29 +551,85 @@ fn canonical_snapshot_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_V24_CANONICAL_SNAPSHOT").is_some_and(|v| v == "1"))
 }
 
+fn v27_alias_upload()->bool{
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_V27_ALIAS_UPLOAD").is_some_and(|v|v=="1"))
+}
+static V27_ALIAS:[std::sync::atomic::AtomicU64;4]=[const{std::sync::atomic::AtomicU64::new(0)};4];
 type CanonicalKey = (u64, u64, usize);
+
+// An immutable upload payload can be shared across virtual aliases even
+// when the destination resources must remain independent. Keep alignment
+// and full range containment explicit; no extrapolation across gaps.
+fn v27_contained(old:CanonicalKey,new:CanonicalKey)->Option<usize>{
+    if old.0!=new.0||new.2==0{return None;}
+    let delta=usize::try_from(new.1.checked_sub(old.1)?).ok()?;
+    if delta%16!=0||delta.checked_add(new.2)?>old.2{return None;}
+    Some(delta)
+}
+#[test]
+fn umcl_v27_upload_containment(){
+    assert_eq!(v27_contained((1,100,128),(1,116,32)),Some(16));
+    assert_eq!(v27_contained((1,100,128),(2,116,32)),None);
+    assert_eq!(v27_contained((1,100,128),(1,115,32)),None);
+    assert_eq!(v27_contained((1,100,128),(1,212,32)),None);
+    assert_eq!(v27_contained((1,100,128),(1,99,1)),None);
+}
+
 struct SnapshotAliases {
     candidates: std::collections::BTreeMap<CanonicalKey, Vec<(usize, u64)>>,
     lookups: usize,
     remaining: usize,
     saved: u64,
     multiple: bool,
+    contained: bool,
 }
 
 impl SnapshotAliases {
     fn new() -> Self {
-        Self::with_versions(crate::asked_for!("VICTORY_V26_SNAPSHOT"))
+        let mut this=Self::with_versions(crate::asked_for!("VICTORY_V26_SNAPSHOT")||v27_alias_upload());
+        this.contained=v27_alias_upload();
+        this
     }
 
     fn with_versions(multiple: bool) -> Self {
         Self { candidates: Default::default(), lookups: CANONICAL_LOOKUPS,
-            remaining: CANONICAL_COMPARE_BUDGET, saved: 0, multiple }
+            remaining: CANONICAL_COMPARE_BUDGET, saved: 0, multiple, contained: false }
     }
 
     // SAFETY: both source ranges are initialized and held stable for the
     // same duration as the ordinary snapshot preparation copies.
     unsafe fn reuse(&mut self, key: CanonicalKey, source: usize, next: u64) -> Option<u64> {
         let n = key.2;
+        if self.contained {
+            let began=std::time::Instant::now();
+            // At most CANONICAL_LOOKUPS keys can have been added in this
+            // submission. Only compare containing ranges of the same generation.
+            let mut hit=None;
+            'search: for (&old,versions) in self.candidates.range((key.0,0,0)..=(key.0,key.1,usize::MAX)).rev(){
+                if old==key{continue;}
+                let Some(delta)=v27_contained(old,key) else{continue;};
+                for &(ptr,offset) in versions{
+                    if n>self.remaining{break 'search;}
+                    self.remaining-=n;
+                    V27_ALIAS[1].fetch_add(n as u64,Ordering::Relaxed);
+                    // SAFETY: both initialized stable source ranges; delta+n
+                    // is inside the previously planned immutable payload.
+                    if unsafe{std::slice::from_raw_parts((ptr+delta) as *const u8,n)
+                        ==std::slice::from_raw_parts(source as *const u8,n)}{
+                        hit=offset.checked_add(delta as u64);
+                        break 'search;
+                    }
+                }
+            }
+            V27_ALIAS[3].fetch_add(began.elapsed().as_nanos() as u64,Ordering::Relaxed);
+            if let Some(offset)=hit{
+                self.saved+=n as u64;
+                V27_ALIAS[0].fetch_add(n as u64,Ordering::Relaxed);
+                V27_ALIAS[2].fetch_add(1,Ordering::Relaxed);
+                return Some(offset);
+            }
+        }
         let versions = self.candidates.entry(key).or_default();
         for &(old, offset) in versions.iter() {
             if n > self.remaining { return None; }
@@ -598,6 +654,21 @@ impl SnapshotAliases {
 
 
 
+#[test]
+fn umcl_v27_upload_reuse_requires_equal_subrange(){
+    let a=[3u8;128];
+    let b=[3u8;32];
+    let c=[4u8;32];
+    let mut cache=SnapshotAliases::with_versions(true);
+    cache.contained=true;
+    unsafe{
+        assert_eq!(cache.reuse((1,0,128),a.as_ptr() as usize,0),None);
+        assert_eq!(cache.reuse((1,16,32),b.as_ptr() as usize,128),Some(16));
+        assert_eq!(cache.reuse((1,16,32),c.as_ptr() as usize,128),None);
+        assert_eq!(cache.reuse((2,16,32),b.as_ptr() as usize,160),None);
+    }
+    assert_eq!(cache.saved,32);
+}
 #[cfg(test)]
 #[test]
 fn v26_snapshot_versions_require_exact_bytes_and_keep_compare_budget() {
@@ -636,7 +707,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut aliases = canonical_snapshot_enabled().then(SnapshotAliases::new);
+    let mut aliases = (canonical_snapshot_enabled()||v27_alias_upload()).then(SnapshotAliases::new);
     let planned = crate::toggled!("VICTORY_V24_DIRTY_PLAN");
     // Work destinations remain relative until allocation succeeds.
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
@@ -687,6 +758,17 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             tracing::info!(count, saved = aliases.saved,
                 compared = CANONICAL_COMPARE_BUDGET - aliases.remaining,
                 keys = aliases.candidates.len(), "V26 immutable snapshot version reuse");
+        }
+    }
+    if v27_alias_upload(){
+        static ROUND:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+        let count=ROUND.fetch_add(1,Ordering::Relaxed)+1;
+        if count.is_power_of_two()||count%256==0{
+            tracing::info!(count,saved_bytes=V27_ALIAS[0].load(Ordering::Relaxed),
+                compared_bytes=V27_ALIAS[1].load(Ordering::Relaxed),
+                hits=V27_ALIAS[2].load(Ordering::Relaxed),
+                search_ns=V27_ALIAS[3].load(Ordering::Relaxed),
+                "V27 contained immutable alias uploads");
         }
     }
     if let Some(aliases) = aliases.filter(|a| a.saved != 0) {
