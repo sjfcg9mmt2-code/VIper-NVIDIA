@@ -95,6 +95,8 @@ mod umcl_retire_v27;
 #[cfg(any(windows, test))]
 mod umcl_shadow_v27;
 #[cfg(windows)]
+mod umcl_sparse_v27;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
