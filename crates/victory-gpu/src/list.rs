@@ -848,6 +848,40 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+// Consecutive identical unsplit UAV barriers in one API call have no
+// intervening work. Do not move barriers across transitions or aliasing.
+#[cfg(windows)]
+fn compact_uav_barriers(barriers: &mut Vec<Barrier>) -> usize {
+    let before = barriers.len();
+    barriers.dedup_by(|a,b| a.kind == 2 && b.kind == 2
+        && a.flags == 0 && b.flags == 0 && a.first == b.first);
+    before - barriers.len()
+}
+
+#[cfg(windows)]
+static V25_UAV_ELIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn v25_barrier_log(frames: f64) {
+    if crate::asked_for!("VICTORY_V25_BARRIERS") {
+        let n = V25_UAV_ELIDED.swap(0,std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(removed_per_frame=n as f64/frames,"V25 consecutive duplicate UAV barriers removed");
+    }
+}
+
+#[cfg(all(windows,test))]
+#[test]
+fn v25_uav_barrier_compaction_keeps_order_and_other_resources() {
+    let a = UAV_BARRIER;
+    let b = Barrier { first: 1usize as This, ..a };
+    let transition = Barrier { kind: 0, ..a };
+    let split = Barrier { flags: 1, ..a };
+    let mut v = vec![a,a,b,b,transition,a,split,a];
+    assert_eq!(compact_uav_barriers(&mut v),2);
+    assert_eq!(v.iter().map(|x|(x.kind,x.flags,x.first as usize)).collect::<Vec<_>>(),
+        vec![(2,0,0),(2,0,1),(0,0,0),(2,0,0),(2,1,0),(2,0,0)]);
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -871,6 +905,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+        if crate::asked_for!("VICTORY_V25_BARRIERS") {
+            let removed = compact_uav_barriers(&mut host);
+            V25_UAV_ELIDED.fetch_add(removed as u64,std::sync::atomic::Ordering::Relaxed);
         }
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
