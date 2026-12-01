@@ -3721,7 +3721,48 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+// Registry census only; no ownership or residency inference from overlap.
+// Take registry metadata separately and release each lock before resolving
+// mappings. The sample is deliberately non-atomic with concurrent remaps.
+fn v27_shadow_census(){
+    if !crate::umcl_shadow_v27::enabled(){return;}
+    static LAST:AtomicU64=AtomicU64::new(0);
+    let now=crate::host::now_ms();
+    let before=LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(before)<10000 ||
+        LAST.compare_exchange(before,now,Ordering::Relaxed,Ordering::Relaxed).is_err(){return;}
+    let mut seen=std::collections::HashSet::new();
+    let mut ranges=Vec::new();
+    let mut logical=0u64;
+    let mut add=|s:&Arc<Shadow>|{
+        if s.in_place()||!seen.insert(s.id()){return;}
+        let (start,len)=s.span();
+        if let (Ok(lo),Some(hi))=(usize::try_from(start),start.checked_add(len).and_then(|e|usize::try_from(e).ok())){
+            if lo<hi{ranges.push((lo,hi));logical=logical.saturating_add(len);}
+        }
+    };
+    let mut busy=0u32;
+    if let Ok(map)=BUFFERS.try_read(){
+        for entry in map.values(){if let Some(s)=&entry.shadow{add(s);}}
+    }else{busy+=1;}
+    if let Ok(map)=LOOSE.try_read(){
+        for s in map.values(){add(s);}
+    }else{busy+=1;}
+    if let Ok(map)=EXACT.try_lock(){
+        for (s,_) in map.1.values(){add(s);}
+    }else{busy+=1;}
+    let count=ranges.len();
+    let c=crate::umcl_shadow_v27::census(crate::inplace::physical_spans(&ranges)
+        .into_iter().map(|s|s.v27_interval()).collect());
+    tracing::info!(mirrors=count,logical_bytes=logical,mapped_bytes=c.mapped_bytes,
+        unique_mapped_bytes=c.unique_bytes,
+        overlap_bytes=c.mapped_bytes.saturating_sub(c.unique_bytes),
+        unmapped_or_unknown_bytes=logical.saturating_sub(c.mapped_bytes),
+        busy_registries=busy,"V27 shadow mirror census (non-atomic, not savings)");
+}
+
 pub(crate) fn let_go_idle() {
+    v27_shadow_census();
     if umcl_enabled() {
         let allowed = UMCL_ADMISSION[0].swap(0, Ordering::Relaxed);
         let refused = UMCL_ADMISSION[1].swap(0, Ordering::Relaxed);
@@ -4019,24 +4060,30 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
+        let parts = if crate::umcl_shadow_v27::enabled() {
+            crate::umcl_shadow_v27::uncovered(self.inside(address, len),
+                pending.iter().map(|&(a,e)| self.inside(a,e-a)))
+        } else {
+            let mut parts = vec![self.inside(address, len)];
+            for &(a, e) in pending.iter() {
+                let (a, e) = self.inside(a, e - a);
+                let mut rest = Vec::with_capacity(parts.len() + 1);
+                for (from, to) in parts {
+                    if e <= from || a >= to {
+                        rest.push((from, to));
+                        continue;
+                    }
+                    if from < a {
+                        rest.push((from, a));
+                    }
+                    if e < to {
+                        rest.push((e, to));
+                    }
                 }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
+                parts = rest;
             }
-            parts = rest;
-        }
+            parts
+        };
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
