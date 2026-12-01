@@ -805,7 +805,8 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
 /// What went up, by send: its number, and the offsets, in order and joined
 /// (a refresh sends thousands of runs of a few words).
 #[derive(Default)]
-struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>);
+struct SentRuns(Vec<(u64, Vec<(usize, usize)>)>,crate::umcl_shadow_v27::VersionedRanges);
+static V27_VERSIONS:[AtomicU64;5]=[const{AtomicU64::new(0)};5];
 
 impl SentRuns {
     #[cfg(test)]
@@ -818,6 +819,17 @@ impl SentRuns {
         if ranges.is_empty() {
             return;
         }
+        if crate::umcl_shadow_v27::versions_enabled(){
+            let began=std::time::Instant::now();
+            let n=ranges.len() as u64;
+            for (a,b) in ranges{self.1.mark(a,b,number);}
+            self.1.compact();
+            V27_VERSIONS[0].fetch_add(1,Ordering::Relaxed);
+            V27_VERSIONS[1].fetch_add(n,Ordering::Relaxed);
+            V27_VERSIONS[2].fetch_max(self.1.len() as u64,Ordering::Relaxed);
+            V27_VERSIONS[3].fetch_add(began.elapsed().as_nanos() as u64,Ordering::Relaxed);
+            return;
+        }
         match self.0.iter_mut().find(|s| s.0 == number) {
             Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
             None => self.0.push((number, ranges)),
@@ -826,11 +838,17 @@ impl SentRuns {
 
     /// Sends up to `number` are of no use any more.
     fn forget(&mut self, number: u64) {
-        self.0.retain(|s| s.0 > number);
+        if crate::umcl_shadow_v27::versions_enabled(){self.1.forget(number);}
+        else{self.0.retain(|s| s.0 > number);}
     }
 
     /// Adds to `out` what sends after `number` took of `[from, to)`.
     fn near(&self, number: u64, from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
+        if crate::umcl_shadow_v27::versions_enabled(){
+            self.1.near(number,from,to,out);
+            V27_VERSIONS[4].fetch_add(1,Ordering::Relaxed);
+            return;
+        }
         for (_, ranges) in self.0.iter().filter(|s| s.0 > number) {
             let first = ranges.partition_point(|r| r.1 <= from);
             out.extend(ranges[first..].iter().take_while(|r| r.0 < to).copied());
@@ -3903,6 +3921,12 @@ fn v27_shadow_census(){
         for (s,_) in map.1.values(){add(s);}
     }else{busy+=1;}
     let count=ranges.len();
+    if crate::umcl_shadow_v27::versions_enabled(){
+        let [batches,input_ranges,peak_intervals,planning_ns,queries]=
+            V27_VERSIONS.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+        tracing::info!(batches,input_ranges,peak_intervals,planning_ns,queries,
+            "V27 newest-send ownership intervals (since last census)");
+    }
     if crate::umcl_sparse_v27::enabled(){
         let [reserved,committed,created,commit_calls,commit_us,fallback]=crate::umcl_sparse_v27::counters();
         tracing::info!(reserved,committed,created,commit_calls,commit_us,fallback,
