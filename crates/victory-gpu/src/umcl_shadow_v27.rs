@@ -69,6 +69,14 @@ pub(crate) fn snapshot_budget(headroom:Option<u64>,pressure:bool)->usize{
     else{256<<20}
 }
 
+// Reservation includes queued and currently executing disposal batches.
+// A failed dispatch returns its reservation; it does not wait for the worker.
+pub(crate) fn reserve_retired(counter:&std::sync::atomic::AtomicU64,bytes:u64,limit:u64)->bool{
+    use std::sync::atomic::Ordering;
+    counter.fetch_update(Ordering::AcqRel,Ordering::Acquire,
+        |n|n.checked_add(bytes).filter(|&end|end<=limit)).is_ok()
+}
+
 // Subtract the union of pending writes from a new snapshot range.
 // Never take old bytes again just because another declaration overlaps.
 pub(crate) fn uncovered(range:(usize,usize),pending:impl Iterator<Item=(usize,usize)>)->Vec<(usize,usize)>{
@@ -161,6 +169,22 @@ pub(crate) struct CandidateKey{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn umcl_shadow_retired_budget_concurrent_admission(){
+        use std::sync::atomic::{AtomicU64,Ordering};
+        let held=AtomicU64::new(0);
+        std::thread::scope(|scope|{
+            for _ in 0..16{
+                let held=&held;
+                scope.spawn(move||{for _ in 0..16{reserve_retired(held,4,64);}});
+            }
+        });
+        assert_eq!(held.load(Ordering::Acquire),64);
+        assert!(!reserve_retired(&held,1,64));
+        held.fetch_sub(32,Ordering::AcqRel);
+        assert!(reserve_retired(&held,32,64));
+        assert!(!reserve_retired(&held,u64::MAX,64));
+    }
     #[test]
     fn umcl_shadow_reuse_requires_same_view_epoch_layout(){
         let a=ViewIdentity{start:1000,len:64,physical:PhysicalRange::new(1,0,64)};
