@@ -496,6 +496,12 @@ pub(crate) struct PhysicalSpan {
 }
 
 impl PhysicalSpan {
+    // Exact half-open section interval for the shadow census. A section
+    // generation identifies location/lifetime, not current byte ownership.
+    pub(crate) fn v27_interval(self)->(u64,u64,u64){
+        (self.generation,self.offset,self.end)
+    }
+
     fn alias_origin(self) -> i128 {
         self.virtual_start as i128 - self.offset as i128
     }
