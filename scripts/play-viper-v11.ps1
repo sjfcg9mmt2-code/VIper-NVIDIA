@@ -6,7 +6,9 @@ param(
     [switch]$V24,
     [switch]$V25,
     [switch]$V26,
-    [ValidateSet('Ownership','SelectiveWait','Snapshot','Resolution','Pipeline')][string[]]$DisableV26 = @(),
+    [ValidateSet('Ownership','SelectiveWait','Snapshot','Resolution','Pipeline','Readback','Streaming')][string[]]$DisableV26 = @(),
+    [switch]$V26QueuePlan,
+    [ValidateSet('Baseline','Air','Diffuse','Reflection')][string]$V26LightingProbe = 'Baseline',
     [switch]$GpuPassProfile,
     [ValidateSet('Memory','Migration','Ownership','Refresh','Readback','Upload','Barriers','Submission','Descriptors','Indirect','Profile','Lighting')][string[]]$DisableV25 = @(),
     [switch]$CanonicalArena,
@@ -148,10 +150,29 @@ foreach ($feature in @('Memory','Migration','Ownership','Refresh','Readback','Up
 if ($V26 -and (-not $V25 -or 'CanonicalOwnership' -in $DisableV24 -or 'Ownership' -in $DisableV25)) {
     throw '-V26 requires -V25 with V24 CanonicalOwnership and V25 Ownership enabled.'
 }
-foreach ($feature in @('Ownership','SelectiveWait','Snapshot','Resolution','Pipeline')) {
+foreach ($feature in @('Ownership','SelectiveWait','Snapshot','Resolution','Pipeline','Readback','Streaming')) {
     $more[('VICTORY_V26_' + $feature.ToUpperInvariant())] = if ($V26 -and $feature -notin $DisableV26) { '1' } else { '0' }
 }
 if ('CanonicalSnapshot' -in $DisableV24) { $more.VICTORY_V26_SNAPSHOT = '0' }
+if (($V26QueuePlan -or $V26LightingProbe -ne 'Baseline') -and -not $V26) {
+    throw 'V26 diagnostic experiments require -V26.'
+}
+# The planning pass has CPU overhead; keep it separate from the FPS benchmark.
+$more.VICTORY_V26_QUEUEPLAN = if ($V26QueuePlan) { '1' } else { '0' }
+if ($V26QueuePlan) {
+    $more.VICTORY_ASYNC_QUEUE = 'plan'
+    Write-Host 'V26 queue planning diagnostic: all work still executes on the direct queue.'
+}
+# One lighting contribution per A/B run; do not alter baseline strengths
+# or infer an indoor/outdoor classification from brightness alone.
+switch ($V26LightingProbe) {
+    'Air'        { $more.VICTORY_AMBIENT_AIR = '0.75' }
+    'Diffuse'    { $more.VICTORY_AMBIENT = '0.55' }
+    'Reflection' { $more.VICTORY_AMBIENT_SPECULAR = '0.75' }
+}
+if ($V26LightingProbe -ne 'Baseline') {
+    Write-Host "V26 lighting probe: $V26LightingProbe (experimental, compare identical scene against Baseline)"
+}
 if ($GpuPassProfile) {
     # Existing per-command GPU timestamp profiler. It serialises lists and
     # enables DRED markers: not a comparable FPS run.
