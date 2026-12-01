@@ -6,7 +6,7 @@ param(
     [switch]$V24,
     [switch]$V25,
     [switch]$V26,
-    [ValidateSet('Ownership','SelectiveWait','Snapshot')][string[]]$DisableV26 = @(),
+    [ValidateSet('Ownership','SelectiveWait','Snapshot','Resolution','Pipeline')][string[]]$DisableV26 = @(),
     [switch]$GpuPassProfile,
     [ValidateSet('Memory','Migration','Ownership','Refresh','Readback','Upload','Barriers','Submission','Descriptors','Indirect','Profile','Lighting')][string[]]$DisableV25 = @(),
     [switch]$CanonicalArena,
@@ -148,7 +148,7 @@ foreach ($feature in @('Memory','Migration','Ownership','Refresh','Readback','Up
 if ($V26 -and (-not $V25 -or 'CanonicalOwnership' -in $DisableV24 -or 'Ownership' -in $DisableV25)) {
     throw '-V26 requires -V25 with V24 CanonicalOwnership and V25 Ownership enabled.'
 }
-foreach ($feature in @('Ownership','SelectiveWait','Snapshot')) {
+foreach ($feature in @('Ownership','SelectiveWait','Snapshot','Resolution','Pipeline')) {
     $more[('VICTORY_V26_' + $feature.ToUpperInvariant())] = if ($V26 -and $feature -notin $DisableV26) { '1' } else { '0' }
 }
 if ('CanonicalSnapshot' -in $DisableV24) { $more.VICTORY_V26_SNAPSHOT = '0' }
