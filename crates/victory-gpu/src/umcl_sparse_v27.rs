@@ -40,7 +40,7 @@ impl Sparse{
     // fail explicitly rather than moving a snapshot under queued raw pointers.
     pub(crate) fn ensure(&mut self,lo:usize,hi:usize){
         assert!(lo<=hi&&hi<=self.bytes,"V27 snapshot range outside reservation");
-        if lo==hi{return;}
+        if self.committed.covers(lo,hi){return;}
         let a=lo&!(PAGE-1);
         let b=hi.checked_add(PAGE-1).expect("snapshot round overflow")&!(PAGE-1);
         for (from,to) in self.committed.gaps(a,b){
@@ -59,7 +59,7 @@ impl Sparse{
         }
     }
     pub(crate) fn contains(&self,lo:usize,hi:usize)->bool{
-        lo<=hi&&hi<=self.bytes&&self.committed.gaps(lo,hi).is_empty()
+        lo<=hi&&hi<=self.bytes&&self.committed.covers(lo,hi)
     }
     pub(crate) fn as_ptr(&self)->*const u8{self.base as *const u8}
     pub(crate) fn as_mut_ptr(&mut self)->*mut u8{self.base as *mut u8}
