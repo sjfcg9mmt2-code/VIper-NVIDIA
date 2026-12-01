@@ -142,7 +142,7 @@ pub(crate) struct Shadow {
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    before: Mutex<Option<BeforeImage>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
@@ -1642,6 +1642,42 @@ mod relay_tests {
     }
 }
 
+// Stable addresses are required by queued copy and landing workers.
+// Sparse mode never decommits while this before-image is alive. Keep the
+// old Vec allocation for small copies and for the legacy keep-snapshot mode.
+enum BeforeImage{
+    Dense(Vec<u8>),
+    Sparse(crate::umcl_sparse_v27::Sparse),
+}
+impl BeforeImage{
+    fn new(total:usize)->Self{
+        if crate::umcl_sparse_v27::enabled()&&!keeps()&&total>=1<<20{
+            if let Some(s)=crate::umcl_sparse_v27::Sparse::reserve(total){return Self::Sparse(s);}
+        }
+        Self::Dense(pooled(total))
+    }
+    fn ensure(&mut self,from:usize,to:usize){
+        if let Self::Sparse(s)=self{s.ensure(from,to);}
+    }
+    fn check(&self,from:usize,to:usize){
+        if let Self::Sparse(s)=self{
+            if !s.contains(from,to){
+                tracing::error!(from,to,"V27 sparse snapshot consumer outside committed range");
+                std::process::abort();
+            }
+        }
+    }
+    fn as_ptr(&self)->*const u8{
+        match self{Self::Dense(v)=>v.as_ptr(),Self::Sparse(s)=>s.as_ptr()}
+    }
+    fn as_mut_ptr(&mut self)->*mut u8{
+        match self{Self::Dense(v)=>v.as_mut_ptr(),Self::Sparse(s)=>s.as_mut_ptr()}
+    }
+    fn retire(self){
+        if let Self::Dense(v)=self{give_back(v);}
+    }
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -2359,7 +2395,10 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(before) => {
+                    before.check(from,to);
+                    (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to)
+                },
                 None => (0, 0, 0, 0, 0),
             }
         })
@@ -3864,6 +3903,11 @@ fn v27_shadow_census(){
         for (s,_) in map.1.values(){add(s);}
     }else{busy+=1;}
     let count=ranges.len();
+    if crate::umcl_sparse_v27::enabled(){
+        let [reserved,committed,created,commit_calls,commit_us,fallback]=crate::umcl_sparse_v27::counters();
+        tracing::info!(reserved,committed,created,commit_calls,commit_us,fallback,
+            "V27 sparse live snapshots (reserved versus committed bytes)");
+    }
     if crate::umcl_shadow_v27::snapshots_enabled()||crate::umcl_shadow_v27::retire_enabled(){
         let idle_bytes=POOL.try_lock().ok().map(|p|p.iter().fold(0u64,|sum,v|sum.saturating_add(v.capacity() as u64)));
         tracing::info!(?idle_bytes,retired_queued_bytes=V27_DROP_BYTES.load(Ordering::Relaxed),
@@ -4249,7 +4293,10 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| pooled(total));
+        let snapshot = before.get_or_insert_with(|| BeforeImage::new(total));
+        // Commit before publishing raw pointers to parallel snapshot jobs.
+        let (lo,hi)=self.inside(address,len);
+        snapshot.ensure(lo,hi);
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -4333,6 +4380,7 @@ impl Shadow {
         {
             // SAFETY: `writing` set the snapshot's bytes of every declared
             // range, at the copy's offsets.
+            before.check(from,to);
             let before = unsafe { std::slice::from_raw_parts(before.as_ptr().add(from), to - from) };
             // By 64 KiB piece: the copy compared with its bytes before the
             // submission (on several threads: gigabytes a frame, bound by
@@ -4444,6 +4492,7 @@ impl Shadow {
         // (`writing`), and these offsets are in a range declared and not
         // done with, whose bytes it holds; nothing else touches them
         // without the lock held here.
+        before.check(at,at+n);
         let held = unsafe { std::slice::from_raw_parts_mut(before.as_mut_ptr().add(at), n) };
         let Some(first) = first_difference(now, held) else {
             return 0;
@@ -4559,7 +4608,7 @@ impl Shadow {
             kept.0.clear();
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            give_back(bytes);
+            bytes.retire();
         }
     }
 
@@ -4769,7 +4818,10 @@ impl Shadow {
             let held = if self.card.is_some() {
                 self.data as usize
             } else {
-                before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
+                before.as_mut().map_or(0, |snapshot| {
+                    snapshot.check(a-self.start as usize,e-self.start as usize);
+                    snapshot.as_mut_ptr() as usize
+                })
             };
             if held == 0 {
                 note_stale(3);
@@ -5456,6 +5508,7 @@ impl Shadow {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
+            snapshot.ensure(from,to);
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
         }
         self.changed(from, to);
@@ -5836,7 +5889,10 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|snapshot| {
+            snapshot.check(at,at+n);
+            snapshot.as_mut_ptr()
+        }) else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the
