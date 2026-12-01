@@ -2422,6 +2422,31 @@ fn readback_trim(capacity: u64, used: u64, pressure: bool) -> bool {
     pressure && capacity >= 64 << 20 && used <= capacity / 4
 }
 
+// Bounded geometric growth avoids rebuilding a retired readback resource
+// every time its working set grows by a small amount. No extra bytes are
+// copied, mapped for CPU consumption, or included in the merge.
+fn v26_readback_capacity(total: u64, previous: u64, headroom: Option<u64>, pressure: bool) -> u64 {
+    const UNIT: u64 = 16 << 20;
+    let exact = total.next_multiple_of(UNIT);
+    if pressure || headroom.is_none_or(|n| n < 4 << 30) || previous == 0 {
+        return exact;
+    }
+    let growth = previous.saturating_add(previous / 2).min(exact.saturating_add(64 << 20));
+    exact.max(growth.next_multiple_of(UNIT))
+}
+
+#[cfg(test)]
+#[test]
+fn v26_readback_growth_is_bounded_and_disabled_under_pressure() {
+    const M: u64 = 1 << 20;
+    assert_eq!(v26_readback_capacity(33*M, 32*M, Some(8<<30), false), 48*M);
+    assert_eq!(v26_readback_capacity(65*M, 64*M, Some(8<<30), false), 96*M);
+    assert_eq!(v26_readback_capacity(513*M, 512*M, Some(8<<30), false), 592*M);
+    assert_eq!(v26_readback_capacity(65*M, 64*M, Some(8<<30), true), 80*M);
+    assert_eq!(v26_readback_capacity(65*M, 64*M, None, false), 80*M);
+    assert_eq!(v26_readback_capacity(65*M, 0, Some(8<<30), false), 80*M);
+}
+
 fn trim_readback(buffer: &mut Option<(ID3D12Resource, usize, u64)>, used: u64) {
     if !crate::toggled!("VICTORY_V24_READBACK_PLAN") { return; }
     let Some(capacity) = buffer.as_ref().map(|b| b.2) else { return; };
@@ -5567,8 +5592,23 @@ impl Host {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
+            let exact = total.next_multiple_of(16 << 20);
+            let grow = crate::asked_for!("VICTORY_V26_READBACK");
+            let previous = f.buffer.as_ref().map_or(0, |b| b.2);
+            let size = if grow {
+                v26_readback_capacity(total, previous, crate::residency::headroom(), crate::residency::pressured())
+            } else { exact };
+            // Release the retired buffer before allocating its replacement;
+            // the preceding fetch and CPU merge have finished on this worker.
+            if grow { f.buffer = None; }
             f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            if grow && f.buffer.is_none() && size > exact {
+                f.buffer = self.shared_buffer(exact).map(|(buffer, data)| (buffer, data as usize, exact));
+            }
+            if grow {
+                tracing::info!(previous, needed = total, allocated = f.buffer.as_ref().map_or(0, |b| b.2),
+                    "V26 retired readback buffer growth");
+            }
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
