@@ -9,6 +9,9 @@ param(
     [switch]$V27Observe,
     [switch]$V27Shadow,
     [switch]$V27Sparse,
+    [switch]$V27AliasUpload,
+    [switch]$V27GpuPool,
+    [switch]$V27Versions,
     [switch]$V27Reuse,
     [switch]$V27Writes,
     [switch]$V27Snapshots,
@@ -157,6 +160,11 @@ $more.VICTORY_V27_OBSERVE = if ($V27Observe) { '1' } else { '0' }
 $more.VICTORY_V27_SHADOW = if ($V27Shadow) { '1' } else { '0' }
 if ($V27Sparse -and -not $V27Shadow) { throw '-V27Sparse requires -V27Shadow for its independent counters.' }
 $more.VICTORY_V27_SPARSE = if ($V27Sparse) { '1' } else { '0' }
+if ($V27Versions -and -not $V27Shadow) { throw '-V27Versions requires -V27Shadow for its counters.' }
+$more.VICTORY_V27_ALIAS_UPLOAD = if ($V27AliasUpload) { '1' } else { '0' }
+$more.VICTORY_V27_GPU_POOL = if ($V27GpuPool) { '1' } else { '0' }
+$more.VICTORY_V27_VERSIONS = if ($V27Versions) { '1' } else { '0' }
+
 if ($V27Reuse -and -not $V27Shadow) { throw '-V27Reuse requires -V27Shadow.' }
 $more.VICTORY_V27_REUSE = if ($V27Reuse) { '1' } else { '0' }
 $more.VICTORY_V27_WRITES = if ($V27Writes) { '1' } else { '0' }
