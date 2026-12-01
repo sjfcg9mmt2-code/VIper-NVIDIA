@@ -79,6 +79,37 @@ impl Drop for Sparse{
 mod tests{
     use super::*;
     #[test]
+    #[ignore = "isolated benchmark"]
+    fn umcl_sparse_benchmark(){
+        const SIZE:usize=64<<20;
+        const ROUNDS:usize=32;
+        const SPANS:usize=128;
+        let mut results=Vec::new();
+        for sparse in [false,true]{
+            let start=std::time::Instant::now();
+            let mut sum=0u64;
+            let mut committed=0usize;
+            for r in 0..ROUNDS{
+                let mut s=Sparse::reserve(SIZE).expect("reserve");
+                if !sparse{s.ensure(0,SIZE);}
+                for i in 0..SPANS{
+                    let at=((i*127+r*31)%(SIZE/PAGE))*PAGE;
+                    s.ensure(at,at+PAGE);
+                    // SAFETY: this page is committed. Same bytes in each case.
+                    let page=unsafe{std::slice::from_raw_parts_mut(s.as_mut_ptr().add(at),PAGE)};
+                    page.fill((i+r) as u8);
+                    sum+=page.iter().map(|&b|b as u64).sum::<u64>();
+                }
+                committed+=s.committed_bytes;
+                std::hint::black_box(s.as_ptr());
+            }
+            results.push((start.elapsed().as_secs_f64()*1000.,committed,sum));
+        }
+        assert_eq!(results[0].2,results[1].2);
+        println!("BENCH 4H dense_commit_ms={:.3} sparse_commit_ms={:.3} dense_committed_bytes={} sparse_committed_bytes={} verified_checksum={}",
+            results[0].0,results[1].0,results[0].1,results[1].1,results[0].2);
+    }
+    #[test]
     fn umcl_sparse_stable_address_and_partial_commit(){
         let mut s=Sparse::reserve(64<<20).expect("reserve");
         let p=s.as_mut_ptr();
