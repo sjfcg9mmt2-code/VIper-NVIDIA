@@ -359,6 +359,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if let Some(host) = p.host_pipeline() { return Some(host); }
     p.retry_host_rejection();
+    // A retry may have completed between the first ready check and this
+    // point. Consume its immutable result rather than dropping another draw.
+    if crate::asked_for!("VICTORY_V26_PIPELINE") {
+        if let Some(host) = p.host_pipeline() { return Some(host); }
+    }
     match p.made.get() {
         Some(Some(host)) => Some(host),
         state => {
@@ -375,6 +380,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     if p.v24_reported.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                         tracing::warn!(key = %p.key, reason, shaders = %hashes(p),
                             "V24 missing pipeline: 0 pending, 1 translation, 2 host rejection");
+                        if crate::asked_for!("VICTORY_V26_PIPELINE") {
+                            tracing::info!(key = %p.key, reason, screen = p.screen,
+                                scene_input = p.scene_input, graphics = p.graphics.is_some(),
+                                frame = crate::frame::current(),
+                                retry_started = p.retry_started.load(Ordering::Relaxed),
+                                "V26 missing pipeline classification");
+                        }
                     }
                 }
             }
