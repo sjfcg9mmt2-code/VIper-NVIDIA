@@ -224,12 +224,50 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.place_with(id,offset,kind,crate::asked_for!("VICTORY_V25_INDIRECT"))
+    }
+
+    fn place_with(&mut self,id:u64,offset:u64,kind:u32,indexed:bool) -> Option<u64> {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
+        if indexed {
+            use std::collections::hash_map::Entry;
+            let next = self.times.len() as u32;
+            let i = match self.known.entry(key) {
+                Entry::Occupied(mut entry) => {
+                    let i = *entry.get();
+                    if self.times[i as usize] < TIMES {
+                        self.times[i as usize] += 1;
+                        // SAFETY: an existing job's count word.
+                        unsafe { table.add(4+4*i as usize).write_volatile(job(source,kind,self.times[i as usize])) };
+                        return Some(place(i));
+                    }
+                    if next == JOBS { return None; }
+                    entry.insert(next);
+                    next
+                }
+                Entry::Vacant(entry) => {
+                    if next == JOBS { return None; }
+                    entry.insert(next);
+                    next
+                }
+            };
+            self.times.push(1);
+            // SAFETY: the new job is within the table; publish its count last.
+            unsafe {
+                let to = table.add(4+4*i as usize);
+                to.write_volatile(job(source,kind,1));
+                to.add(1).write_volatile(offset);
+                to.add(2).write_volatile(self.base+i*SLOT);
+                to.add(3).write_volatile(0);
+                table.write_volatile(i+1);
+            }
+            return Some(place(i));
+        }
         if let Some(&i) = self.known.get(&key)
             && self.times[i as usize] < TIMES
         {
@@ -255,6 +293,28 @@ impl Table {
         }
         Some(place(i))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn v25_indirect_single_lookup_matches_legacy_job_bytes() {
+    let mut a = vec![u32::MAX; TABLE as usize/4+1];
+    let mut b = a.clone();
+    let mut old = unsafe { Table::new(a.as_mut_ptr().cast(),4096,[7,9,11,13]) };
+    let mut new = unsafe { Table::new(b.as_mut_ptr().cast(),4096,[7,9,11,13]) };
+    for k in 0..(TIMES*3) {
+        let id=if k%17==0 { 8 } else { 7 };
+        assert_eq!(old.place_with(id,64,10,false),new.place_with(id,64,10,true));
+    }
+    for k in 0..(JOBS*3) {
+        let id=[7,9,11,13,15][(k%5) as usize];
+        let offset=u64::from(k%200)*16;
+        let kind=[0,1,2,10,3][(k%5) as usize];
+        assert_eq!(old.place_with(id,offset,kind,false),new.place_with(id,offset,kind,true));
+    }
+    assert_eq!(a,b);
+    assert_eq!(old.times,new.times);
+    assert_eq!(old.known,new.known);
 }
 
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
