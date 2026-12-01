@@ -494,11 +494,14 @@ pub(crate) struct PhysicalSpan {
 }
 
 impl PhysicalSpan {
+    fn alias_origin(self) -> i128 {
+        self.virtual_start as i128 - self.offset as i128
+    }
+
     pub(crate) fn aliases(self, other: Self) -> bool {
         self.generation == other.generation && self.offset < other.end
             && other.offset < self.end
-            && (self.virtual_start as i128 - self.offset as i128)
-                != (other.virtual_start as i128 - other.offset as i128)
+            && self.alias_origin() != other.alias_origin()
     }
 }
 
@@ -537,8 +540,16 @@ pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)
     // Most mappings belong to unrelated sections. Index the writer
     // generations once rather than comparing each read to every writer.
     let mut sorted = writes.to_vec();
+    let compact = crate::asked_for!("VICTORY_V26_OWNERSHIP");
+    if compact {
+        let before = sorted.len();
+        physical_compact(&mut sorted);
+        if sorted.len() < before {
+            v26_ownership_event(&V26_COMPACTIONS, "compacted writer spans", before, sorted.len());
+        }
+    }
     sorted.sort_unstable_by_key(|w| (w.generation, w.offset));
-    let indexed = crate::asked_for!("VICTORY_V25_OWNERSHIP");
+    let indexed = compact || crate::asked_for!("VICTORY_V25_OWNERSHIP");
     let prefix = if indexed { physical_prefix(&sorted) } else { Vec::new() };
     let v = views();
     let mut scratch = Vec::new();
@@ -554,14 +565,100 @@ pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)
             } else { first..sorted.len() };
             for w in sorted[candidates].iter().take_while(|w| w.generation == read.generation && w.offset < read.end) {
                 work += 1;
-                if w.aliases(*read) { return true; }
+                if w.aliases(*read) {
+                    if compact { v26_ownership_event(&V26_EXACT, "exact cross-alias conflict", work, sorted.len()); }
+                    return true;
+                }
                 // Bounded CPU cost; cannot establish absence of conflict
                 // within budget, so conservatively settle the flights.
-                if work >= MAX_COMPARISONS { return true; }
+                if work >= MAX_COMPARISONS {
+                    if compact { v26_ownership_event(&V26_BUDGET, "comparison budget fallback", work, sorted.len()); }
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+// Union only touching/overlapping spans from the same section lifetime
+// AND virtual-to-physical translation. Never bridge gaps or combine views.
+// This preserves the exact set of bytes that can conflict with any reader.
+fn physical_compact(spans: &mut Vec<PhysicalSpan>) {
+    spans.sort_unstable_by_key(|w| (w.generation, w.alias_origin(), w.offset));
+    let mut used = 0usize;
+    for i in 0..spans.len() {
+        let w = spans[i];
+        if used != 0 {
+            let last = &mut spans[used - 1];
+            if last.generation == w.generation && last.alias_origin() == w.alias_origin()
+                && w.offset <= last.end
+            {
+                last.end = last.end.max(w.end);
+                continue;
+            }
+        }
+        spans[used] = w;
+        used += 1;
+    }
+    spans.truncate(used);
+}
+
+use std::sync::atomic::AtomicU64 as V26Counter;
+static V26_COMPACTIONS: V26Counter = V26Counter::new(0);
+static V26_EXACT: V26Counter = V26Counter::new(0);
+static V26_BUDGET: V26Counter = V26Counter::new(0);
+
+fn v26_ownership_event(counter: &V26Counter, reason: &'static str, input: usize, spans: usize) {
+    let count = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+    if count.is_power_of_two() {
+        tracing::info!(count, reason, input, spans, "V26 physical ownership");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v26_physical_compaction_preserves_cross_alias_conflicts() {
+    let mut original = Vec::new();
+    // Include distinct generations, overlapping and touching intervals,
+    // gaps, duplicate ranges, and negative virtual translations.
+    for generation in 0..3u64 {
+        for origin in [-32i128, 0, 65536] {
+            for (lo, hi) in [(64u64, 80u64), (64, 80), (70, 96), (96, 112), (128, 160)] {
+                original.push(PhysicalSpan {
+                    generation, offset: lo, end: hi,
+                    virtual_start: (lo as i128 + origin) as usize,
+                });
+            }
+        }
+    }
+    let mut compacted = original.clone();
+    physical_compact(&mut compacted);
+    assert_eq!(compacted.len(), 18);
+    for generation in 0..4u64 {
+        for origin in [-32i128, 0, 65536, 131072] {
+            for lo in 32..170u64 {
+                for len in [1u64, 8, 32, 64] {
+                    let read = PhysicalSpan { generation, offset: lo, end: lo + len,
+                        virtual_start: (lo as i128 + origin) as usize };
+                    assert_eq!(original.iter().any(|w| w.aliases(read)),
+                        compacted.iter().any(|w| w.aliases(read)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v26_physical_compaction_does_not_exhaust_budget_on_duplicate_same_view() {
+    let w = PhysicalSpan { generation: 1, offset: 0, end: 65536, virtual_start: 65536 };
+    let mut spans = vec![w; 65537];
+    physical_compact(&mut spans);
+    assert_eq!(spans, vec![w]);
+    assert!(!spans[0].aliases(w));
+    let other = PhysicalSpan { virtual_start: 131072, ..w };
+    assert!(spans[0].aliases(other));
 }
 
 // Prefix maximum of end offsets, reset at each section generation.
