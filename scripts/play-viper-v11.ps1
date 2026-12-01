@@ -6,7 +6,7 @@ param(
     [switch]$V24,
     [switch]$V25,
     [switch]$V26,
-    [ValidateSet('Ownership')][string[]]$DisableV26 = @(),
+    [ValidateSet('Ownership','SelectiveWait','Snapshot')][string[]]$DisableV26 = @(),
     [switch]$GpuPassProfile,
     [ValidateSet('Memory','Migration','Ownership','Refresh','Readback','Upload','Barriers','Submission','Descriptors','Indirect','Profile','Lighting')][string[]]$DisableV25 = @(),
     [switch]$CanonicalArena,
@@ -148,7 +148,10 @@ foreach ($feature in @('Memory','Migration','Ownership','Refresh','Readback','Up
 if ($V26 -and (-not $V25 -or 'CanonicalOwnership' -in $DisableV24 -or 'Ownership' -in $DisableV25)) {
     throw '-V26 requires -V25 with V24 CanonicalOwnership and V25 Ownership enabled.'
 }
-$more.VICTORY_V26_OWNERSHIP = if ($V26 -and 'Ownership' -notin $DisableV26) { '1' } else { '0' }
+foreach ($feature in @('Ownership','SelectiveWait','Snapshot')) {
+    $more[('VICTORY_V26_' + $feature.ToUpperInvariant())] = if ($V26 -and $feature -notin $DisableV26) { '1' } else { '0' }
+}
+if ('CanonicalSnapshot' -in $DisableV24) { $more.VICTORY_V26_SNAPSHOT = '0' }
 if ($GpuPassProfile) {
     # Existing per-command GPU timestamp profiler. It serialises lists and
     # enables DRED markers: not a comparable FPS run.
