@@ -5,7 +5,8 @@ param(
     [ValidateSet('0','1')][string]$Umcl = '0',
     [switch]$V24,
     [switch]$V25,
-    [ValidateSet('Memory','Migration','Ownership','Refresh','Readback')][string[]]$DisableV25 = @(),
+    [switch]$GpuPassProfile,
+    [ValidateSet('Memory','Migration','Ownership','Refresh','Readback','Upload','Barriers','Submission','Descriptors','Indirect','Profile','Lighting')][string[]]$DisableV25 = @(),
     [switch]$CanonicalArena,
     [switch]$PieceLedger,
     [ValidateSet('Lighting','PipelineRetry','PipelineDiagnostics','UmclTelemetry','Streaming','MemoryPressure','Temporal','AsyncMigration','CanonicalSnapshot','CanonicalOwnership','DirtyPlan','ReadbackPlan')][string[]]$DisableV24 = @(),
@@ -64,8 +65,9 @@ param(
 $ErrorActionPreference = 'Continue'
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw 'Title executable not found.' }
 $repo = Split-Path $PSScriptRoot -Parent
-$victory = Join-Path $repo 'target\release\victory.exe'
-if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { throw 'Build the release executable before starting the experiment.' }
+$build = if ($GpuPassProfile) { 'diag' } else { 'release' }
+$victory = Join-Path $repo "target\$build\victory.exe"
+if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { throw "Build the $build executable before starting the experiment." }
 $revision = (& git -C $repo rev-parse HEAD)
 if ($LASTEXITCODE -ne 0 -or -not $revision) { throw 'Cannot identify source revision.' }
 $binary = (Get-FileHash -LiteralPath $victory -Algorithm SHA256 -ErrorAction Stop).Hash
@@ -138,8 +140,16 @@ if ($CanonicalArena -and (-not $V24 -or $Umcl -ne '1' -or 'CanonicalOwnership' -
 $more.VICTORY_V24_CANONICAL_ARENA = $(if ($CanonicalArena) { '1' } else { '0' })
 $more.VICTORY_V24_PIECE_LEDGER = $(if ($PieceLedger) { '1' } else { '0' })
 if ($V25 -and (-not $V24 -or $Umcl -ne '1')) { throw '-V25 requires -V24 -Umcl 1.' }
-foreach ($feature in @('Memory','Migration','Ownership','Refresh','Readback')) {
+foreach ($feature in @('Memory','Migration','Ownership','Refresh','Readback','Upload','Barriers','Submission','Descriptors','Indirect','Profile','Lighting')) {
     $more[('VICTORY_V25_' + $feature.ToUpperInvariant())] = if ($V25 -and $feature -notin $DisableV25) { '1' } else { '0' }
+}
+if ($GpuPassProfile) {
+    # Existing per-command GPU timestamp profiler. It serialises lists and
+    # enables DRED markers: not a comparable FPS run.
+    $more.VICTORY_GPU_TIMING = '1'
+    $more.VICTORY_D3D12_DRED = '1'
+    $more.VICTORY_V25_PROFILE = '0'
+    Write-Host 'GPU pass profiling: diagnostic build; synchronised lists; not for FPS comparison.'
 }
 if ($V24) {
     $more.VICTORY_AMBIENT_ONCE = $(if ('Lighting' -notin $DisableV24) { '1' } else { '0' })
@@ -190,4 +200,4 @@ if ($InputCandidate) {
 if ($more.VICTORY_V11_FINE_OWNERSHIP -eq '1' -and $more.VICTORY_V11_STRICT_GEOMETRY -ne '1') { throw 'Fine ownership requires strict geometry.' }
 Write-Host "V11 experiment: $Stage; fine ownership=$($more.VICTORY_V11_FINE_OWNERSHIP); lighting=$($more.VICTORY_V11_LIGHTING); shadow=$($more.VICTORY_V11_SHADOW_FILTER); DLSS Quality; no frame generation; CPU readback enabled"
 # Keep all other settings identical, including the mapped-memory budget.
-& "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build release -SeriesS -Dlss quality -NoFrameGenReady -Fps 1000 -IgnoreSavedSettings -More $more
+& "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build $build -SeriesS -Dlss quality -NoFrameGenReady -Fps 1000 -IgnoreSavedSettings -More $more
