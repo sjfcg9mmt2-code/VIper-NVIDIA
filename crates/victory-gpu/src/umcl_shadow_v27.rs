@@ -58,6 +58,58 @@ impl WriteUnion{
     }
 }
 
+switch!(versions_enabled,"VICTORY_V27_VERSIONS");
+
+// Last send number per disjoint byte interval. For stale readback
+// protection, only the newest overlapping send matters: a byte is
+// protected iff at least one send newer than the fetch covered it.
+// This is NOT proof that a GPU shader wrote the byte or that it is current.
+#[derive(Default)]
+pub(crate) struct VersionedRanges(std::collections::BTreeMap<usize,(usize,u64)>);
+impl VersionedRanges{
+    fn split(&mut self,at:usize){
+        let Some((&lo,&(hi,version)))=self.0.range(..at).next_back() else{return;};
+        if at>=hi{return;}
+        self.0.insert(lo,(at,version));
+        self.0.insert(at,(hi,version));
+    }
+    pub(crate) fn mark(&mut self,a:usize,b:usize,version:u64){
+        if a>=b{return;}
+        self.split(a);self.split(b);
+        let prior:Vec<_>=self.0.range(a..b).map(|(&lo,&(hi,v))|(lo,hi,v)).collect();
+        let mut cursor=a;
+        for (lo,hi,v) in prior{
+            if cursor<lo{self.0.insert(cursor,(lo,version));}
+            if version>v{self.0.insert(lo,(hi,version));}
+            cursor=hi;
+        }
+        if cursor<b{self.0.insert(cursor,(b,version));}
+    }
+    // Compact equal-version neighbors only after the batch.
+    pub(crate) fn compact(&mut self){
+        let mut joined=std::collections::BTreeMap::new();
+        let mut last=None::<(usize,usize,u64)>;
+        for (&lo,&(hi,v)) in &self.0{
+            match last{
+                Some((a,b,n)) if b==lo&&n==v=>last=Some((a,hi,n)),
+                Some((a,b,n))=>{joined.insert(a,(b,n));last=Some((lo,hi,v));},
+                None=>last=Some((lo,hi,v)),
+            }
+        }
+        if let Some((a,b,v))=last{joined.insert(a,(b,v));}
+        self.0=joined;
+    }
+    pub(crate) fn forget(&mut self,through:u64){self.0.retain(|_,(_,v)|*v>through);}
+    pub(crate) fn near(&self,number:u64,from:usize,to:usize,out:&mut Vec<(usize,usize)>){
+        if from>=to{return;}
+        let first=self.0.range(..=from).next_back().map_or(from,|(&lo,_)|lo);
+        for (&lo,&(hi,v)) in self.0.range(first..to){
+            if hi>from&&v>number{out.push((lo.max(from),hi.min(to)));}
+        }
+    }
+    pub(crate) fn len(&self)->usize{self.0.len()}
+}
+
 // Tight fit for retired CPU snapshots, not live before-images. Avoid
 // assigning a very large retained allocation to a small declaration.
 pub(crate) fn snapshot_fit(n:usize)->usize{
@@ -207,6 +259,42 @@ pub(crate) struct CandidateKey{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn umcl_shadow_versioned_ranges_preserve_newest_overlap(){
+        let mut v=VersionedRanges::default();
+        v.mark(10,30,4);v.mark(20,40,6);v.mark(15,25,3);
+        v.compact();assert_eq!(v.len(),2);
+        let mut out=Vec::new();v.near(4,0,50,&mut out);
+        assert_eq!(out,vec![(20,40)]);
+        v.forget(4);out.clear();v.near(0,0,50,&mut out);
+        assert_eq!(out,vec![(20,40)]);
+    }
+    #[test]
+    fn umcl_shadow_versioned_ranges_match_history_randomized(){
+        let mut seed=18273u64;
+        let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);(seed>>32) as usize};
+        let mut v=VersionedRanges::default();
+        let mut reference=[0u64;256];
+        let mut retired=0u64;
+        for i in 1..=20000u64{
+            let a=next()%256;let b=next()%257;
+            let lo=a.min(b);let hi=a.max(b);
+            let n=retired+1+(next() as u64%32);
+            v.mark(lo,hi,n);
+            for x in &mut reference[lo..hi]{*x=(*x).max(n);}
+            if i%17==0{
+                retired+=1;v.forget(retired);
+                for x in &mut reference{if *x<=retired{*x=0;}}
+            }
+            if i%31==0{v.compact();}
+            let lo=next()%256;let hi=lo+next()%(257-lo);
+            let threshold=retired+next() as u64%32;
+            let mut out=Vec::new();v.near(threshold,lo,hi,&mut out);
+            let mut actual=[false;256];
+            for (a,b) in out{for x in &mut actual[a..b]{assert!(!*x);*x=true;}}
+            for x in 0..256{assert_eq!(actual[x],x>=lo&&x<hi&&reference[x]>threshold);}
+        }
+    }
     #[test]
     #[ignore = "isolated benchmark"]
     fn umcl_shadow_cross_address_benchmark(){
