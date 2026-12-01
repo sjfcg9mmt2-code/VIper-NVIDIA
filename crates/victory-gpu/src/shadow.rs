@@ -1679,7 +1679,7 @@ fn v25_trim_snapshots(pool: &mut Vec<Vec<u8>>, limit: usize) -> Vec<Vec<u8>> {
 }
 
 pub(crate) fn trim_snapshot_pool() {
-    if !crate::toggled!("VICTORY_V25_MEMORY") { return; }
+    if !crate::asked_for!("VICTORY_V25_MEMORY") { return; }
     let limit = v25_snapshot_limit(crate::residency::headroom(), crate::residency::pressured());
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1713,7 +1713,7 @@ fn give_back(v: Vec<u8>) {
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     }
-    if crate::toggled!("VICTORY_V25_MEMORY") {
+    if crate::asked_for!("VICTORY_V25_MEMORY") {
         let limit = v25_snapshot_limit(crate::residency::headroom(), crate::residency::pressured());
         let mut gone = v25_trim_snapshots(&mut pool, limit);
         let kept = pool.len().min(snapshots_kept());
