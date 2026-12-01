@@ -463,6 +463,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    crate::shadow::trim_snapshot_pool();
+    send::trim_idle();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
@@ -3117,8 +3119,9 @@ fn canonical_writes(back: &[Declared], texture_back_ranges: &[(usize, usize)], w
 // writer to land before the CPU prepares that view's next GPU copy.
 fn canonical_blocked(runs: &[&HostList]) -> bool {
     if !canonical_ownership() { return false; }
-    let writes = line().physical_writes.clone();
-    if writes.is_empty() { return false; }
+    // Defer cloning the writer set until after checking for an opaque step.
+    // An opaque step still requires the same conservative wait.
+    if line().physical_writes.is_empty() { return false; }
     let mut ranges = Vec::new();
     let mut add = |at: usize, len: usize| {
         if len != 0 { ranges.push((at, at.saturating_add(len))); }
@@ -3139,6 +3142,7 @@ fn canonical_blocked(runs: &[&HostList]) -> bool {
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, ranges);
+    let writes = line().physical_writes.clone();
     crate::inplace::physical_conflict(&writes, &joined)
 }
 
