@@ -163,7 +163,7 @@ fn migration_capacity(bytes: u64) -> Option<u64> {
 }
 
 fn migration_pressure() -> bool {
-    if crate::toggled!("VICTORY_V25_MIGRATION") {
+    if crate::asked_for!("VICTORY_V25_MIGRATION") {
         // Keep the emergency floor. Moderate pressure may reuse a
         // retired allocation but may not grow the migration pool.
         return crate::residency::critical_commit()
@@ -201,7 +201,7 @@ fn migrate(host: &Host, source: &ID3D12Resource, bytes: u64) -> Option<Migration
         .min_by_key(|(_, m)| m.capacity).map(|(i, _)| i);
     // Existing capacity is already included in reported usage. Never
     // charge its full allocation twice, but preserve the local reserve.
-    let v25 = crate::toggled!("VICTORY_V25_MIGRATION");
+    let v25 = crate::asked_for!("VICTORY_V25_MIGRATION");
     if v25 && crate::residency::pressured() && reuse.is_none() {
         migration_stat(&MIGRATION_FALLBACK, "V25 growth blocked by pressure", bytes);
         return None;
@@ -289,7 +289,7 @@ fn kept() -> u64 {
     let normal = if on_card() { 256 << 20 } else { 768 << 20 };
     static V24: OnceLock<bool> = OnceLock::new();
     let enabled = *V24.get_or_init(|| std::env::var_os("VICTORY_V24_MEMORY_PRESSURE").is_some_and(|v| v == "1"));
-    if crate::toggled!("VICTORY_V25_MEMORY") {
+    if crate::asked_for!("VICTORY_V25_MEMORY") {
         return v25_spare_limit(normal, crate::residency::headroom(), crate::residency::pressured());
     }
     spare_limit(normal, crate::residency::headroom(), enabled)
@@ -317,7 +317,7 @@ fn v25_trim_spare(spare: &mut Vec<Memory>, limit: u64) -> Vec<Memory> {
 }
 
 pub(super) fn trim_idle() {
-    if !crate::toggled!("VICTORY_V25_MEMORY") { return; }
+    if !crate::asked_for!("VICTORY_V25_MEMORY") { return; }
     let gone = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         v25_trim_spare(&mut spare, kept())
@@ -398,7 +398,7 @@ pub(super) fn give_back(mut memory: Memory) {
     }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    if crate::toggled!("VICTORY_V25_MEMORY") {
+    if crate::asked_for!("VICTORY_V25_MEMORY") {
         let gone = v25_trim_spare(&mut spare, kept());
         drop(spare);
         drop(gone);
