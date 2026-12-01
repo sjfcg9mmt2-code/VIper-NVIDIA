@@ -3797,7 +3797,7 @@ fn v27_shadow_census(){
         candidate_bytes=candidate_bytes.saturating_add(key.width.saturating_mul((n-1) as u64));
     }
     tracing::info!(same,changed,newly_known,unknown,candidate_groups,candidate_mirrors,
-        declared_written_groups,candidate_bytes,busy_registries,
+        declared_written_groups,candidate_bytes,busy_registries=busy,
         "V27 shadow backing candidates (identity only, no sharing)");
     let c=crate::umcl_shadow_v27::census(crate::inplace::physical_spans(&ranges)
         .into_iter().map(|s|s.v27_interval()).collect());
