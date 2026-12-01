@@ -2856,6 +2856,34 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 
 // Do not allocate one flag tuple per clean page: retain only wanted
 // identities. Sorting/dedup preserves the original cross-range union.
+// The wanted list is sorted and deduplicated. Intersect the declared
+// span with it once instead of searching for every clean piece.
+fn v25_wanted_slice(wanted: &[(usize,u32)], copy: usize, first: u32, count: u32) -> &[(usize,u32)] {
+    let begin = wanted.partition_point(|&key| key < (copy,first));
+    let end = begin + wanted[begin..].partition_point(|&(c,p)| c == copy && p >= first && p-first < count);
+    &wanted[begin..end]
+}
+
+#[cfg(test)]
+#[test]
+fn v25_sparse_wanted_slice_matches_per_piece_search() {
+    let mut wanted = Vec::new();
+    for copy in 0..9 {
+        for p in (copy as u32..8192).step_by(17) { wanted.push((copy,p)); }
+    }
+    for copy in 0..11 {
+        for first in [0,1,16,4095,8190,u32::MAX-1,u32::MAX] {
+            for count in [0,1,3,99,4096] {
+                let actual: Vec<_> = v25_wanted_slice(&wanted,copy,first,count)
+                    .iter().map(|&(_,p)|p-first).collect();
+                let expected: Vec<_> = (0..count).filter(|&p| first.checked_add(p)
+                    .is_some_and(|k| wanted.binary_search(&(copy,k)).is_ok())).collect();
+                assert_eq!(actual,expected);
+            }
+        }
+    }
+}
+
 fn wanted_pieces(flags: impl Iterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
     let mut pieces: Vec<(usize, u32)> = flags.filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
@@ -5422,10 +5450,14 @@ impl Host {
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
-                    for p in 0..r.span.pieces {
-                        if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
-                            continue;
-                        }
+                    let sparse = crate::toggled!("VICTORY_V25_READBACK");
+                    let selected = if sparse {
+                        v25_wanted_slice(&fetched, copy, r.span.first, r.span.pieces)
+                    } else { &[] };
+                    let positions = selected.iter().map(|&(_,p)|p-r.span.first)
+                        .chain((0..if sparse { 0 } else { r.span.pieces }).filter(|&p|
+                            fetched.binary_search(&(copy, r.span.first + p)).is_ok()));
+                    for p in positions {
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
