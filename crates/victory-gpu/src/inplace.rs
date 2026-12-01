@@ -538,7 +538,7 @@ pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)
     // generations once rather than comparing each read to every writer.
     let mut sorted = writes.to_vec();
     sorted.sort_unstable_by_key(|w| (w.generation, w.offset));
-    let indexed = crate::toggled!("VICTORY_V25_OWNERSHIP");
+    let indexed = crate::asked_for!("VICTORY_V25_OWNERSHIP");
     let prefix = if indexed { physical_prefix(&sorted) } else { Vec::new() };
     let v = views();
     let mut scratch = Vec::new();
