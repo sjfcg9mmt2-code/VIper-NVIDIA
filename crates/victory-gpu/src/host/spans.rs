@@ -26,6 +26,10 @@ pub(super) struct Spans {
     lists: Vec<ID3D12CommandList>,
     ticks_per_ms: f64,
     next: usize,
+    fences: Vec<u64>,
+    classes: Vec<usize>,
+    sampled: bool,
+    samples: [Sample; 2],
     sums: Sums,
 }
 
@@ -64,6 +68,37 @@ impl Sums {
     }
 }
 
+#[derive(Default,Clone,Copy)]
+struct Sample { count: u64, ticks: u64, longest: u64 }
+
+impl Sample {
+    fn add(&mut self, start: u64, end: u64) {
+        if start == 0 || end < start { return; }
+        let took = end-start;
+        self.count += 1;
+        self.ticks = self.ticks.saturating_add(took);
+        self.longest = self.longest.max(took);
+    }
+}
+
+fn slot_ready(fence: u64, completed: u64) -> bool {
+    completed != u64::MAX && completed >= fence
+}
+
+#[cfg(test)]
+#[test]
+fn v25_profile_never_reuses_unretired_or_removed_device_slots() {
+    assert!(slot_ready(10,10));
+    assert!(!slot_ready(11,10));
+    assert!(!slot_ready(10,u64::MAX));
+    let mut s = Sample::default();
+    s.add(100,130);
+    s.add(200,260);
+    s.add(0,10);
+    s.add(400,390);
+    assert_eq!((s.count,s.ticks,s.longest),(2,90,60));
+}
+
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1"))
@@ -74,35 +109,41 @@ static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 impl Host {
     /// The lists that go in front of and behind a submission about to be
     /// sent to the drawing queue, if stamps are asked for.
-    pub(super) fn span_lists(&self) -> Option<[ID3D12CommandList; 2]> {
-        if !on() {
-            return None;
-        }
+    pub(super) fn span_lists(&self, fence: u64, card_work: bool) -> Option<[ID3D12CommandList; 2]> {
+        let full = cfg!(feature="diagnostics") && on();
+        let sampled = !full && crate::asked_for!("VICTORY_V25_PROFILE");
+        if !full && (!sampled || fence % 7 != 0) { return None; }
         let mut made = SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
         let spans = made
             .get_or_insert_with(|| {
-                self.make_spans()
+                self.make_spans(if sampled { 64 } else { SPANS }, sampled)
                     .inspect_err(|e| tracing::warn!(error = %e, "no stamps around submissions"))
                     .ok()
             })
             .as_mut()?;
         let i = spans.next;
-        spans.next = (i + 1) % SPANS;
-        // The stamps of the submission that had these lists, that many
-        // submissions ago: long done.
-        // SAFETY: inside the mapping; written by the card at whole words.
-        let (start, end) = unsafe {
-            let at = (spans.data as *mut u64).add(2 * i);
-            let read = (at.read_volatile(), at.add(1).read_volatile());
-            at.write_volatile(0);
-            at.add(1).write_volatile(0);
-            read
-        };
-        spans.sums.add(start, end);
-        Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
+        let old = spans.fences[i];
+        if old != 0 {
+            // SAFETY: live fence; never reuse a query or mapped result while
+            // its previous graphics submission could still be executing.
+            if !slot_ready(old, unsafe { self.fence.GetCompletedValue() }) { return None; }
+            let (start,end) = unsafe {
+                let at = (spans.data as *mut u64).add(2*i);
+                (at.read_volatile(),at.add(1).read_volatile())
+            };
+            if spans.sampled {
+                spans.samples[spans.classes[i]].add(start,end);
+            } else {
+                spans.sums.add(start,end);
+            }
+        }
+        spans.fences[i] = fence;
+        spans.classes[i] = usize::from(card_work);
+        spans.next = (i+1) % spans.fences.len();
+        Some([spans.lists[2*i].clone(), spans.lists[2*i+1].clone()])
     }
 
-    fn make_spans(&self) -> windows::core::Result<Spans> {
+    fn make_spans(&self, slots: usize, sampled: bool) -> windows::core::Result<Spans> {
         let device = &self.device;
         // SAFETY: plain object creation; lists of one allocator recorded one
         // after the other.
@@ -111,19 +152,19 @@ impl Host {
             device.CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: 2 * SPANS as u32,
+                    Count: 2 * slots as u32,
                     NodeMask: 0,
                 },
                 &mut heap,
             )?;
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
-            let back = self.read_back_buffer(16 * SPANS as u64).ok_or_else(windows::core::Error::empty)?;
+            let back = self.read_back_buffer(16 * slots as u64).ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
             back.Map(0, None, Some(&mut data))?;
-            std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * SPANS);
+            std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * slots);
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let mut lists = Vec::with_capacity(2 * SPANS);
-            for i in 0..2 * SPANS as u32 {
+            let mut lists = Vec::with_capacity(2 * slots);
+            for i in 0..2 * slots as u32 {
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
@@ -139,6 +180,10 @@ impl Host {
                 lists,
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
+                fences: vec![0;slots],
+                classes: vec![0;slots],
+                sampled,
+                samples: [Sample::default();2],
                 sums: Sums::default(),
             })
         }
@@ -152,6 +197,7 @@ static STAMPED: Mutex<(u64, u64, u64, Vec<usize>)> = Mutex::new((0, 0, 0, Vec::n
 
 /// The title's GPU timestamp at `at` was given the value `now` (ticks of 10
 /// ns).
+#[cfg(feature="diagnostics")]
 pub(crate) fn stamped(at: usize, now: u64) {
     if !on() {
         return;
@@ -168,6 +214,7 @@ pub(crate) fn stamped(at: usize, now: u64) {
 
 /// The viewports' sizes seen (each said once): whether the title draws its
 /// scene at sizes of its choice.
+#[cfg(feature="diagnostics")]
 pub(crate) fn viewport(width: u32, height: u32) {
     if !on() || width < 1024 || height < 576 {
         return;
@@ -198,6 +245,17 @@ pub(super) fn line(frames: f64) {
     let Some(Some(spans)) = made.as_mut() else {
         return;
     };
+    if spans.sampled {
+        for (class,s) in std::mem::take(&mut spans.samples).into_iter().enumerate() {
+            if s.count == 0 { continue; }
+            let rate = spans.ticks_per_ms.max(1.0);
+            tracing::info!(card_work=class==1, samples=s.count,
+                mean_gpu_ms=s.ticks as f64/rate/s.count as f64,
+                max_gpu_ms=s.longest as f64/rate,
+                "V25 sampled GPU submission timestamps (retired samples, not per-frame totals)");
+        }
+        return;
+    }
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
