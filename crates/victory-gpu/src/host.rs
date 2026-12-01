@@ -4377,6 +4377,8 @@ fn late_line(frames: f64) {
     v117_log(frames);
     v118_log(frames);
     v119_log(frames);
+    send::v25_log(frames);
+    crate::list::v25_barrier_log(frames);
     if crate::toggled!("VICTORY_V24_UMCL_TELEMETRY") {
         let retired = V24_UPLOAD_RETIRED.load(Ordering::Relaxed);
         let issued = V24_UPLOAD_ISSUED.load(Ordering::Relaxed);
@@ -4432,7 +4434,6 @@ mod panel;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
-#[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -6702,8 +6703,7 @@ impl Host {
             let writes: Vec<_> = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             let physical_writes = canonical_writes(&back, &texture_back_ranges, &writes);
             *submitted += 1;
-            #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
+            if let Some([front, behind]) = self.span_lists(*submitted, card.is_some()) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
@@ -6713,7 +6713,9 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    if !crate::asked_for!("VICTORY_V25_SUBMISSION") || from != to {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                    }
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -10211,7 +10213,6 @@ impl Meter {
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         two_queues::line(frames);
-        #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
