@@ -1048,6 +1048,39 @@ impl Memory {
                 latest_writer = latest_writer.max(writer);
                 latest_writer_retired = latest_writer_retired.max(retired);
             }
+            if crate::umcl_retire_v27::requested() {
+                // Coarse evidence per arena, sampled for diagnostics only.
+                // An idle-looking journal does not establish that all
+                // snapshot/landing references have retired.
+                let directory = self.directory.1.upload_progress();
+                let mut masks = HashMap::<usize, u8>::new();
+                let mut blocked = [0usize; 7];
+                let mut candidates = 0usize;
+                for (copy, _) in self.canonical.retired_slots() {
+                    let mask = *masks.entry(copy).or_insert_with(|| {
+                        let shadow = &self.copies[copy];
+                        let evidence = crate::umcl_retire_v27::evidence(
+                            directory, shadow.upload_progress(), shadow.writer_progress());
+                        if evidence.eligible() { 0 } else { evidence.blockers() }
+                    });
+                    if mask == 0 { candidates += 1; }
+                    for (bit, count) in blocked.iter_mut().enumerate() {
+                        *count += usize::from(mask & (1 << bit) != 0);
+                    }
+                }
+                tracing::info!(
+                    allocated_slots = self.arenas.len() * (ARENA / PAGE) as usize,
+                    free_slots = self.free.len(),
+                    quarantined_slots = self.canonical.quarantined(),
+                    quarantined_mib = (self.canonical.quarantined() as u64 * PAGE) >> 20,
+                    candidate_slots = candidates,
+                    blocked_recordings = blocked[0], blocked_direct = blocked[1],
+                    blocked_directory_upload = blocked[2], blocked_arena_upload = blocked[3],
+                    blocked_arena_writer = blocked[4], blocked_unproven_consumers = blocked[5],
+                    blocked_health = blocked[6],
+                    "V27 reclamation audit (no recycling)"
+                );
+            }
             if crate::shadow::piece_ledger_enabled() {
                 let mut tracked = 0usize;
                 let mut uploads_pending = 0usize;
