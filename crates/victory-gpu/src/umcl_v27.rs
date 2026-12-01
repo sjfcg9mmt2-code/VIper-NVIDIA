@@ -141,6 +141,11 @@ impl Ledger {
         }
         Ok(())
     }
+    /// Stable identity of the currently mapped physical page. Never reuse
+    /// an identity after its last binding has been removed.
+    pub fn physical_identity(&self, address: u64) -> Result<u64, Error> {
+        self.id(address)
+    }
     pub fn version(&self, address: u64, side: Side) -> Result<Option<u64>, Error> {
         let p = &self.pages[&self.id(address)?];
         Ok(p.copies[side.ix()])
