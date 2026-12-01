@@ -290,6 +290,67 @@ impl Ledger {
 }
 
 #[cfg(test)]
+#[path = "umcl_pool_v27.rs"]
+mod pool;
+
+#[cfg(test)]
+mod backing_tests {
+    use super::*;
+    // Two actual RAM slabs emulate distinct backing domains for this test.
+    // Hardware fences are separately checked by the D3D12 harness; these
+    // fence values are synthetic and are not GPU validation.
+    #[test]
+    fn canonical_ledger_and_pool_preserve_bytes_across_aliases() {
+        let mut ledger=Ledger::new(8*PAGE,8*PAGE);
+        let mut hp=pool::Pool::new(8);
+        let mut dp=pool::Pool::new(8);
+        let mut host=vec![0u8;8*PAGE as usize];
+        let mut device=vec![0u8;8*PAGE as usize];
+        let mut seed=0x123456789abcdef_u64;
+        for iteration in 1..=256_u64 {
+            let h=hp.allocate(1).unwrap();
+            let d=dp.allocate(1).unwrap();
+            let hs=h.offset() as usize;let ds=d.offset() as usize;
+            let n=PAGE as usize;
+            let va=PAGE;let alias=2*PAGE;
+            ledger.map_range(va,PAGE,Side::Host).unwrap();
+            ledger.alias(va,alias).unwrap();
+            host[hs..hs+n].fill(iteration as u8);
+            let t=ledger.plan(alias,Access::CopyTo(Side::Device)).unwrap();
+            let f=Fence{queue:1,value:iteration};
+            let pf=pool::Fence{queue:1,value:iteration};
+            ledger.submitted(t,f).unwrap();
+            hp.submitted(h,pf).unwrap();dp.submitted(d,pf).unwrap();
+            assert_eq!(hp.release(h),Err(pool::PoolError::Busy));
+            device[ds..ds+n].copy_from_slice(&host[hs..hs+n]);
+            ledger.complete(t,f).unwrap();hp.completed(h,pf).unwrap();dp.completed(d,pf).unwrap();
+            let t=ledger.plan(va,Access::Write(Side::Device)).unwrap();
+            let f=Fence{queue:2,value:iteration};
+            let pf=pool::Fence{queue:2,value:iteration};
+            ledger.submitted(t,f).unwrap();dp.submitted(d,pf).unwrap();
+            let mut oracle=host[hs..hs+n].to_vec();
+            seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;
+            let start=seed as usize%(n-64);
+            oracle[start..start+64].fill(0xa5);
+            device[ds+start..ds+start+64].fill(0xa5);
+            ledger.complete(t,f).unwrap();dp.completed(d,pf).unwrap();
+            assert_eq!(ledger.plan(alias,Access::Read(Side::Host)),Err(Error::Stale));
+            let t=ledger.plan(alias,Access::CopyTo(Side::Host)).unwrap();
+            let f=Fence{queue:3,value:iteration};
+            let pf=pool::Fence{queue:3,value:iteration};
+            ledger.submitted(t,f).unwrap();hp.submitted(h,pf).unwrap();dp.submitted(d,pf).unwrap();
+            host[hs..hs+n].copy_from_slice(&device[ds..ds+n]);
+            ledger.complete(t,f).unwrap();hp.completed(h,pf).unwrap();dp.completed(d,pf).unwrap();
+            assert_eq!(&host[hs..hs+n],oracle.as_slice());
+            ledger.evict(va,Side::Device).unwrap();dp.release(d).unwrap();
+            ledger.unmap(va).unwrap();ledger.unmap(alias).unwrap();hp.release(h).unwrap();
+            assert_eq!(ledger.snapshot().committed,[0,0]);
+        }
+        assert_eq!(hp.free_pages(),8);assert_eq!(dp.free_pages(),8);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn fence(value: u64) -> Fence { Fence { queue: 1, value } }
