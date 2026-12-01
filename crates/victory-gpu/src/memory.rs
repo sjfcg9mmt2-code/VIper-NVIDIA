@@ -125,29 +125,10 @@ fn canonical_arena_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_V24_CANONICAL_ARENA").is_some_and(|v| v == "1"))
 }
 
-// The arena slot is shared by aliases of a complete physical page. The
-// per-virtual-page owners still track packed structure lifetimes.
-#[derive(Debug, PartialEq, Eq)]
-struct CanonicalArena {
-    at: usize,
-    copy: usize,
-    refs: usize,
-    taken: u64,
-    initialized: bool,
-}
-
-impl CanonicalArena {
-    fn new(at: usize, copy: usize) -> Self { Self { at, copy, refs: 1, taken: 0, initialized: false } }
-    fn needs_capture(&self, wrote: Option<u64>) -> bool {
-        !self.initialized || self.taken == 0 || wrote.is_none_or(|w| w > self.taken)
-    }
-    fn captured(&mut self, epoch: Option<u64>) {
-        self.initialized = true;
-        if let Some(epoch) = epoch { self.taken = self.taken.max(epoch); }
-    }
-    fn attach(&mut self) { self.refs += 1; }
-    fn detach(&mut self) -> bool { self.refs -= 1; self.refs == 0 }
-}
+// Canonical backing ownership is now managed by the V27 registry.
+use crate::umcl_backing_v27::Ownership;
+#[cfg(test)]
+use crate::umcl_backing_v27::CanonicalArena;
 
 /// A page of title memory in an arena.
 struct Held {
@@ -190,12 +171,9 @@ struct Memory {
     arenas: Vec<(usize, usize)>,
     /// By title page.
     pages: HashMap<u64, Held>,
-    canonical: HashMap<PhysicalPage, CanonicalArena>,
+    canonical: Ownership,
     canonical_virtual: HashMap<u64, PhysicalPage>,
     mapping_epoch: u64,
-    /// Slots no longer mapped by any alias; never recycle them into another
-    /// physical lifetime while recorded lists may still name this directory.
-    canonical_quarantined: usize,
     // One scratch page reused across capture calls under MEMORY's mutex.
     canonical_scratch: Vec<u8>,
     next_page_lifetime: u64,
@@ -293,10 +271,9 @@ impl Memory {
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
-            canonical: HashMap::new(),
+            canonical: Ownership::default(),
             canonical_virtual: HashMap::new(),
             mapping_epoch: 0,
-            canonical_quarantined: 0,
             canonical_scratch: Vec::new(),
             next_page_lifetime: 0,
             order: Vec::new(),
@@ -522,10 +499,7 @@ impl Memory {
 
     fn attach_canonical(&mut self, page: u64) -> bool {
         let Some(key) = Self::physical_page(page) else { return false; };
-        let Some(backing) = self.canonical.get_mut(&key) else { return false; };
-        if !backing.initialized { return false; }
-        backing.attach();
-        let (at, copy, taken) = (backing.at, backing.copy, backing.taken);
+        let Some((at, copy, taken)) = self.canonical.attach(key) else { return false; };
         let lifetime = self.page_lifetime();
         self.pages.insert(page, Held { canonical: Some(key), lifetime, at, copy, taken, looked: u64::MAX,
             born: self.frame, owners: 0, theirs: false });
@@ -544,17 +518,25 @@ impl Memory {
         // independent legacy page rather than replace a live backing.
         let canonical = canonical.filter(|key| !self.canonical.contains_key(key));
         if let Some(key) = canonical {
-            self.canonical.insert(key, CanonicalArena::new(at, copy));
+            if !self.canonical.reserve(key, at, copy) {
+                // Do not put a conflicting slot back into circulation.
+                tracing::warn!(?key, at, copy, "V27 backing reservation conflict; slot withheld");
+                return false;
+            }
         }
         let lifetime = self.page_lifetime();
         self.pages.insert(page, Held { canonical, lifetime, at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         if let Some(key) = canonical {
-            if !self.capture_arena(page, 0, PAGE as usize, false, None) {
+            if !self.capture_arena(page, 0, PAGE as usize, false, None)
+                || !self.canonical.publish(key) {
                 // No directory entry or GPU-visible address was published.
                 // This is an unpublished reservation, not a retired slot.
                 self.pages.remove(&page);
-                self.canonical.remove(&key);
-                self.free.push((copy, at));
+                if let Some(slot) = self.canonical.abort(key) {
+                    self.free.push(slot);
+                } else {
+                    tracing::warn!(?key, "V27 backing abort rejected; slot withheld");
+                }
                 return false;
             }
         }
@@ -574,9 +556,8 @@ impl Memory {
         if let Some(key) = held.canonical {
             self.canonical_virtual.remove(&page);
             crate::watch::wrote(self.entry(page) as usize, 8);
-            if self.canonical.get_mut(&key).is_some_and(CanonicalArena::detach) {
-                self.canonical.remove(&key);
-                self.canonical_quarantined += 1;
+            if !self.canonical.release(key) {
+                tracing::warn!(?key, "V27 backing release mismatch; slot withheld");
             }
         } else {
             self.free.push((held.copy, held.at));
@@ -1089,7 +1070,7 @@ impl Memory {
                 pending_upload_arenas, latest_upload, latest_retired,
                 pending_writer_arenas, latest_writer, latest_writer_retired,
                 aliases = self.canonical.values().map(|b| b.refs).sum::<usize>(),
-                quarantined = self.canonical_quarantined,
+                quarantined = self.canonical.quarantined(),
                 captures = s.captures, retries = s.capture_retries, forced_bytes = s.forced_bytes,
                 remap_scans = s.remap_scans, remap_invalidations = s.remap_invalidations,
                 "V24 writable canonical arena");
