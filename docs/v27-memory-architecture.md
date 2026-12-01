@@ -35,3 +35,15 @@ The 16 GiB case models 262,144 pages without allocating 16 GiB. Churn, alias, ra
 6. Enable a startup-only opt-in backend after correctness tests. Keep legacy path intact; compare identical scenes and resolution, capture peak RAM/VRAM, actual bytes copied, missing valid accesses, first-visible asset latency, p95 frame time and image correctness. Separate correctness diagnostics from FPS benchmarks.
 
 A ledger by itself cannot emulate coherent unified physical memory on a discrete GPU. The new model must own real resource transitions before any claim of runtime improvement.
+
+
+## Stage 2 validation and stage 3a (2026-12-01)
+
+Reported Windows validation: 15 software tests passed in 0.08 s; RTX NVIDIA staged and GPU upload hardware cases each verified 1 GiB across 256 flights and 1,008 partial spans, zero stored D3D12 errors. These tests are separate from the runtime and do not prove a unified production backing allocator.
+
+Stage 3a compiles the canonical ledger into the Windows GPU crate. In-place section mapping and unmapping events feed the opt-in V27 observer under the existing VIEWS ordering. Section generation + offset identifies shared physical pages. The observer is bounded to 524,288 tracked virtual pages, skips unaligned/partial views and reports logical page counts (not physical committed/resident bytes). On a model conflict it stops observation; legacy behavior is unchanged. It neither tracks arbitrary private allocations nor owns CPU/GPU writes, actual D3D12 backing, or fences. An observation build is not a benchmark.
+
+Run from the repository root on Windows:
+    cargo test -p victory-gpu --lib umcl_ -- --nocapture
+
+Expected: 17 candidate tests (15 stage 2 plus 2 observer tests). For a subsequent real-title diagnostic run set VICTORY_V27_OBSERVE=1 in the process environment before starting the existing launcher. Look for "V27 section mapping observer" and "V27 observer stopped" messages. Disable by unsetting the variable before launch. A skipped count means coverage is incomplete, not a successful observation of those mappings.
