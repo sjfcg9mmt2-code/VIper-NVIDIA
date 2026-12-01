@@ -493,6 +493,28 @@ fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> 
 /// bytes.
 static STAGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// Release-build texture streaming census. Counts requests at the stage
+// they reach; allocation bytes are not actual transfer bytes or latency.
+static V26_STREAM: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn v26_stream(index: usize, n: u64) {
+    if crate::asked_for!("VICTORY_V26_STREAMING") {
+        V26_STREAM[index].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn v26_stream_line(frames: f64) {
+    if !crate::asked_for!("VICTORY_V26_STREAMING") { return; }
+    use std::sync::atomic::Ordering::Relaxed;
+    let [no_copy, no_staging, first, repeat, clean, allocation_bytes] =
+        V26_STREAM.each_ref().map(|n| n.swap(0, Relaxed));
+    if no_copy + no_staging + first + repeat + clean != 0 {
+        tracing::info!(frames, no_copy, no_staging, first, repeat, clean,
+            allocation_bytes, "V26 texture streaming request census (allocation bytes, not transfer bytes)");
+    }
+}
+
 pub(crate) fn live_staging_bytes() -> u64 {
     STAGED[1].load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -793,11 +815,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {
+        v26_stream(0, 1);
         return;
     };
     let texture = &copy.texture;
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
+        v26_stream(1, 1);
         return;
     };
     UPLOAD_STAGED.set(true);
@@ -998,12 +1022,15 @@ impl PreludeUpload {
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+            v26_stream(4, 1);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
+        v26_stream(if first_upload { 2 } else { 3 }, 1);
+        v26_stream(5, self.staging.bytes);
         // A host copy that took the place of one with fewer levels: the slots
         // that show that one are made again once this upload has run.
         if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
