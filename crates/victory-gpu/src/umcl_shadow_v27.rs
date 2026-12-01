@@ -7,6 +7,68 @@ pub(crate) fn enabled()->bool{
     *ON.get_or_init(||std::env::var_os("VICTORY_V27_SHADOW").is_some_and(|v|v=="1"))
 }
 
+// Independent opt-ins. Reuse also requires the shadow identity adapter.
+macro_rules! switch {
+    ($name:ident,$env:literal)=>{
+        pub(crate) fn $name()->bool{
+            static ON:OnceLock<bool>=OnceLock::new();
+            *ON.get_or_init(||std::env::var_os($env).is_some_and(|v|v=="1"))
+        }
+    };
+}
+switch!(reuse_enabled,"VICTORY_V27_REUSE");
+switch!(writes_enabled,"VICTORY_V27_WRITES");
+switch!(snapshots_enabled,"VICTORY_V27_SNAPSHOTS");
+switch!(retire_enabled,"VICTORY_V27_RETIRE_POOL");
+
+// Deliberately limited to the same virtual extent and unchanged map epoch.
+// Different virtual addresses still need offset-aware shared writeback.
+pub(crate) fn reusable(a:ViewIdentity,b:ViewIdentity,old_epoch:u64,new_epoch:u64,
+    width:u64,expected_width:u64,ordinary:bool)->bool{
+    ordinary&&old_epoch==new_epoch&&a==b&&a.physical.is_some()&&width==expected_width
+}
+
+// Exact ownership declarations stay in the original vector. This union
+// is an index for queries only; overlapping flights cannot free each other.
+#[derive(Default)]
+pub(crate) struct WriteUnion(std::collections::BTreeMap<usize,usize>);
+impl WriteUnion{
+    pub(crate) fn insert(&mut self,mut a:usize,mut b:usize){
+        if a>=b{return;}
+        if let Some((&lo,&hi))=self.0.range(..=a).next_back(){
+            if hi>=a{a=lo;b=b.max(hi);self.0.remove(&lo);}
+        }
+        while let Some((&lo,&hi))=self.0.range(a..).next(){
+            if lo>b{break;}
+            b=b.max(hi);self.0.remove(&lo);
+        }
+        self.0.insert(a,b);
+    }
+    pub(crate) fn rebuild(&mut self,ranges:&[(usize,usize)]){
+        self.0.clear();
+        for &(a,b) in ranges{self.insert(a,b);}
+    }
+    pub(crate) fn overlaps(&self,a:usize,b:usize)->bool{
+        a<b&&self.0.range(..b).next_back().is_some_and(|(_,hi)|*hi>a)
+    }
+    pub(crate) fn gaps(&self,a:usize,b:usize)->Vec<(usize,usize)>{
+        if a>=b{return Vec::new();}
+        let start=self.0.range(..=a).next_back().map_or(a,|(&lo,_)|lo);
+        uncovered((a,b),self.0.range(start..b).map(|(&lo,&hi)|(lo,hi)))
+    }
+}
+
+// Tight fit for retired CPU snapshots, not live before-images. Avoid
+// assigning a very large retained allocation to a small declaration.
+pub(crate) fn snapshot_fit(n:usize)->usize{
+    n.saturating_add((n/4).max(64<<10))
+}
+pub(crate) fn snapshot_budget(headroom:Option<u64>,pressure:bool)->usize{
+    if pressure||headroom.is_some_and(|n|n<1536<<20){16<<20}
+    else if headroom.is_some_and(|n|n<4<<30){64<<20}
+    else{256<<20}
+}
+
 // Subtract the union of pending writes from a new snapshot range.
 // Never take old bytes again just because another declaration overlaps.
 pub(crate) fn uncovered(range:(usize,usize),pending:impl Iterator<Item=(usize,usize)>)->Vec<(usize,usize)>{
@@ -99,6 +161,53 @@ pub(crate) struct CandidateKey{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn umcl_shadow_reuse_requires_same_view_epoch_layout(){
+        let a=ViewIdentity{start:1000,len:64,physical:PhysicalRange::new(1,0,64)};
+        assert!(reusable(a,a,10,10,65536,65536,true));
+        assert!(!reusable(a,a,10,11,65536,65536,true));
+        assert!(!reusable(a,ViewIdentity{start:2000,..a},10,10,65536,65536,true));
+        assert!(!reusable(a,a,10,10,65536,256,true));
+        assert!(!reusable(a,a,10,10,65536,65536,false));
+        let unknown=ViewIdentity{physical:None,..a};
+        assert!(!reusable(unknown,unknown,10,10,65536,65536,true));
+    }
+    #[test]
+    fn umcl_shadow_write_union_preserves_overlap_after_retirement(){
+        let mut u=WriteUnion::default();
+        u.insert(5,20);u.insert(10,30);u.insert(40,50);
+        assert_eq!(u.gaps(0,60),vec![(0,5),(30,40),(50,60)]);
+        u.rebuild(&[(10,30),(40,50)]);
+        assert!(!u.overlaps(5,10));assert!(u.overlaps(10,11));
+        assert_eq!(u.gaps(0,60),vec![(0,10),(30,40),(50,60)]);
+    }
+    #[test]
+    fn umcl_shadow_write_union_randomized(){
+        let mut seed=456u64;
+        let mut next=||{seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);(seed>>32) as usize%128};
+        for _ in 0..1000{
+            let mut u=WriteUnion::default();
+            let mut ranges=Vec::new();
+            for _ in 0..24{
+                let a=next();let b=next();let a0=a.min(b);let b0=a.max(b);
+                u.insert(a0,b0);ranges.push((a0,b0));
+            }
+            let a=next();let b=next();let lo=a.min(b);let hi=a.max(b);
+            assert_eq!(u.gaps(lo,hi),uncovered((lo,hi),ranges.iter().copied()));
+            assert_eq!(u.overlaps(lo,hi),lo<hi&&ranges.iter().any(|&(a,b)|a<b&&a<hi&&b>lo));
+            ranges.truncate(12);u.rebuild(&ranges);
+            assert_eq!(u.gaps(lo,hi),uncovered((lo,hi),ranges.iter().copied()));
+        }
+    }
+    #[test]
+    fn umcl_shadow_snapshot_limits_are_bounded(){
+        assert_eq!(snapshot_fit(1<<20),1280<<10);
+        assert_eq!(snapshot_fit(usize::MAX),usize::MAX);
+        assert_eq!(snapshot_budget(Some(0),false),16<<20);
+        assert_eq!(snapshot_budget(Some(3<<30),false),64<<20);
+        assert_eq!(snapshot_budget(Some(8<<30),false),256<<20);
+        assert_eq!(snapshot_budget(Some(8<<30),true),16<<20);
+    }
     #[test]
     fn umcl_shadow_identity_separates_address_and_generation(){
         let p=PhysicalRange::new(1,100,64).unwrap();
