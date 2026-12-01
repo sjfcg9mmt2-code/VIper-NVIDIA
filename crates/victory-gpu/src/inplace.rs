@@ -765,8 +765,11 @@ pub(crate) fn capture_canonical_page(at: usize, expected: (u64, u64), dst: &mut 
 // Unlike canonical_alias_range, a single mapped view is also a valid
 // location identity. Resolve all requested ranges under one view-table read.
 pub(crate) fn v27_shadow_identities(ranges:&[(u64,u64)])->Vec<Option<crate::umcl_shadow_v27::PhysicalRange>>{
+    v27_shadow_identity_stamp(ranges).1
+}
+pub(crate) fn v27_shadow_identity_stamp(ranges:&[(u64,u64)])->(u64,Vec<Option<crate::umcl_shadow_v27::PhysicalRange>>){
     let v=views();
-    ranges.iter().map(|&(at,len)|{
+    let identities=ranges.iter().map(|&(at,len)|{
         let start=usize::try_from(at).ok()?;
         let len_usize=usize::try_from(len).ok()?;
         if len_usize==0{return None;}
@@ -774,7 +777,8 @@ pub(crate) fn v27_shadow_identities(ranges:&[(u64,u64)])->Vec<Option<crate::umcl
         let Cover::Run(section,offset)=cover_in(&v.views,start,len_usize) else{return None;};
         let generation=*v.generations.get(&section)?;
         crate::umcl_shadow_v27::PhysicalRange::new(generation,offset,len)
-    }).collect()
+    }).collect();
+    (v.mapping_epoch,identities)
 }
 
 /// Identity of a contiguous aliased physical byte range, while the current
