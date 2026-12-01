@@ -5,7 +5,7 @@ param(
     [ValidateSet('0','1')][string]$Umcl = '0',
     [switch]$V24,
     [switch]$V25,
-    [ValidateSet('Memory','Migration','Ownership')][string[]]$DisableV25 = @(),
+    [ValidateSet('Memory','Migration','Ownership','Refresh','Readback')][string[]]$DisableV25 = @(),
     [switch]$CanonicalArena,
     [switch]$PieceLedger,
     [ValidateSet('Lighting','PipelineRetry','PipelineDiagnostics','UmclTelemetry','Streaming','MemoryPressure','Temporal','AsyncMigration','CanonicalSnapshot','CanonicalOwnership','DirtyPlan','ReadbackPlan')][string[]]$DisableV24 = @(),
@@ -138,7 +138,7 @@ if ($CanonicalArena -and (-not $V24 -or $Umcl -ne '1' -or 'CanonicalOwnership' -
 $more.VICTORY_V24_CANONICAL_ARENA = $(if ($CanonicalArena) { '1' } else { '0' })
 $more.VICTORY_V24_PIECE_LEDGER = $(if ($PieceLedger) { '1' } else { '0' })
 if ($V25 -and (-not $V24 -or $Umcl -ne '1')) { throw '-V25 requires -V24 -Umcl 1.' }
-foreach ($feature in @('Memory','Migration','Ownership')) {
+foreach ($feature in @('Memory','Migration','Ownership','Refresh','Readback')) {
     $more[('VICTORY_V25_' + $feature.ToUpperInvariant())] = if ($V25 -and $feature -notin $DisableV25) { '1' } else { '0' }
 }
 if ($V24) {
