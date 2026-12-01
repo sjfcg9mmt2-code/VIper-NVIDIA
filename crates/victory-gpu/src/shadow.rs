@@ -3488,6 +3488,42 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
         .collect()
 }
 
+fn v25_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_V25_REFRESH").is_some_and(|v| v == "1"))
+}
+
+// Enumerate dirty 4 KiB runs, not individual subpages, when enabled.
+// The legacy path still visits each set bit separately.
+fn part_groups(mut bits: u16, grouped: bool) -> impl Iterator<Item=(usize,usize)> {
+    std::iter::from_fn(move || {
+        if bits == 0 { return None; }
+        let first = bits.trailing_zeros() as usize;
+        let past = if grouped {
+            first + (bits >> first).trailing_ones() as usize
+        } else { first + 1 };
+        bits &= if past == 16 { 0 } else { u16::MAX << past };
+        Some((first,past))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn v25_dirty_part_groups_cover_every_mask_exactly() {
+    for mask in 0..=u16::MAX {
+        let mut seen = 0u16;
+        let mut last = 0;
+        for (first,past) in part_groups(mask,true) {
+            assert!(first >= last && first < past && past <= 16);
+            for bit in first..past { seen |= 1u16 << bit; }
+            last = past;
+        }
+        assert_eq!(seen,mask);
+        let legacy: Vec<_> = part_groups(mask,false).map(|(a,_)|a).collect();
+        assert_eq!(legacy, (0..16).filter(|&k| mask >> k & 1 != 0).collect::<Vec<_>>());
+    }
+}
+
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
@@ -3504,8 +3540,8 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+            for (first, past) in part_groups(parts, v25_refresh()) {
+                let (a, b) = ((page * PAGE + first * PART).max(from), (page * PAGE + past * PART).min(to));
                 if a >= b {
                     continue;
                 }
@@ -4883,8 +4919,16 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
+        // Empty/new-only refreshes have no previously copied dirty pages.
+        // Avoid contending on the global write journal in that case. The
+        // same ranged bookkeeping below still runs even for a clean range.
+        let v25 = v25_refresh();
+        let runs = if v25 && again_at.is_empty() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
+        let bytes = if v25 && runs.is_empty() { 0 } else { self.take_all(runs) };
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
