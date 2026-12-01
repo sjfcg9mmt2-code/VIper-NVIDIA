@@ -5450,7 +5450,7 @@ impl Host {
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
-                    let sparse = crate::toggled!("VICTORY_V25_READBACK");
+                    let sparse = crate::asked_for!("VICTORY_V25_READBACK");
                     let selected = if sparse {
                         v25_wanted_slice(&fetched, copy, r.span.first, r.span.pieces)
                     } else { &[] };
