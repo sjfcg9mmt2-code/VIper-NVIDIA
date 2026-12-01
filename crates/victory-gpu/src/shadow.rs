@@ -1654,6 +1654,56 @@ fn snapshots_kept() -> usize {
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
+// V25 limits only retired CPU snapshots, never the before-image of a
+// submission that is still in flight.
+fn v25_snapshot_limit(headroom: Option<u64>, pressure: bool) -> usize {
+    match headroom {
+        Some(n) if n < 1536 << 20 => 32 << 20,
+        Some(n) if n < 4 << 30 || pressure => 128 << 20,
+        _ if pressure => 128 << 20,
+        _ => 512 << 20,
+    }
+}
+
+fn v25_trim_snapshots(pool: &mut Vec<Vec<u8>>, limit: usize) -> Vec<Vec<u8>> {
+    let mut gone = Vec::new();
+    let mut bytes = pool.iter().map(|b| b.capacity()).sum::<usize>();
+    // The list is descending by capacity. Remove the largest first until
+    // the strict byte limit holds; keep the indexed search order intact.
+    while bytes > limit && !pool.is_empty() {
+        let v = pool.remove(0);
+        bytes -= v.capacity();
+        gone.push(v);
+    }
+    gone
+}
+
+pub(crate) fn trim_snapshot_pool() {
+    if !crate::toggled!("VICTORY_V25_MEMORY") { return; }
+    let limit = v25_snapshot_limit(crate::residency::headroom(), crate::residency::pressured());
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        v25_trim_snapshots(&mut pool, limit)
+    };
+    if !gone.is_empty() {
+        let bytes = gone.iter().map(|b| b.capacity()).sum::<usize>();
+        tracing::info!(bytes, limit, "V25 idle CPU snapshots trimmed");
+    }
+    drop(gone);
+}
+
+#[cfg(test)]
+#[test]
+fn v25_snapshot_budget_is_strict_and_preserves_order() {
+    let mut pool = [128,64,32,16].into_iter().map(Vec::<u8>::with_capacity).collect();
+    let gone = v25_trim_snapshots(&mut pool, 80);
+    assert_eq!(gone.len(),2);
+    assert_eq!(pool.iter().map(|v| v.capacity()).collect::<Vec<_>>(), vec![32,16]);
+    assert_eq!(v25_snapshot_limit(Some(0), true),32<<20);
+    assert_eq!(v25_snapshot_limit(Some(3<<30),true),128<<20);
+    assert_eq!(v25_snapshot_limit(Some(8<<30),false),512<<20);
+}
+
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1662,6 +1712,15 @@ fn give_back(v: Vec<u8>) {
     } else {
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    }
+    if crate::toggled!("VICTORY_V25_MEMORY") {
+        let limit = v25_snapshot_limit(crate::residency::headroom(), crate::residency::pressured());
+        let mut gone = v25_trim_snapshots(&mut pool, limit);
+        let kept = pool.len().min(snapshots_kept());
+        gone.extend(pool.split_off(kept));
+        drop(pool);
+        drop(gone);
+        return;
     }
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
