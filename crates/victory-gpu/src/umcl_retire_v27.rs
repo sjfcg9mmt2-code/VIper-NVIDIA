@@ -70,6 +70,46 @@ pub(crate) fn sample(value:u64){
 }
 pub(crate) fn requested()->bool{enabled()}
 
+// This gate is deliberately independent of allocation and has no authority
+// to release a slot. Every flag must be established under the final runtime
+// synchronization contract before it can be used for real reuse.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Evidence {
+    pub(crate) recordings_retired:bool,
+    pub(crate) direct_retired:bool,
+    pub(crate) directory_upload_retired:bool,
+    pub(crate) arena_upload_retired:bool,
+    pub(crate) arena_writer_retired:bool,
+    pub(crate) other_consumers_proven:bool,
+    pub(crate) healthy:bool,
+}
+impl Evidence {
+    pub(crate) fn blockers(self)->u8 {
+        u8::from(!self.recordings_retired)
+        | (u8::from(!self.direct_retired)<<1)
+        | (u8::from(!self.directory_upload_retired)<<2)
+        | (u8::from(!self.arena_upload_retired)<<3)
+        | (u8::from(!self.arena_writer_retired)<<4)
+        | (u8::from(!self.other_consumers_proven)<<5)
+        | (u8::from(!self.healthy)<<6)
+    }
+    pub(crate) fn eligible(self)->bool { self.blockers()==0 }
+}
+pub(crate) fn evidence(directory:(u64,u64), upload:(u64,u64), writer:(u64,u64))->Evidence {
+    if !enabled(){return Evidence::default();}
+    let t=tracker();
+    Evidence{
+        recordings_retired:t.recordings==0,
+        direct_retired:t.required!=0 && t.completed>=t.required,
+        directory_upload_retired:directory.1>=directory.0,
+        arena_upload_retired:upload.1>=upload.0,
+        arena_writer_retired:writer.1>=writer.0,
+        // No live proof yet for copy queue, CPU landing and snapshots.
+        other_consumers_proven:false,
+        healthy:!t.failed,
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -95,6 +135,24 @@ mod tests{
             else{t.signal(1,false);t.sample(1);}
             t.end();assert!(!t.quiescent());assert!(t.failed);
         }
+    }
+    #[test]
+    fn umcl_v27_reclamation_requires_every_independent_proof(){
+        for mask in 0..128u8 {
+            let e=Evidence{
+                recordings_retired:mask&1!=0,direct_retired:mask&2!=0,
+                directory_upload_retired:mask&4!=0,arena_upload_retired:mask&8!=0,
+                arena_writer_retired:mask&16!=0,other_consumers_proven:mask&32!=0,
+                healthy:mask&64!=0,
+            };
+            assert_eq!(e.blockers(),127^mask);
+            assert_eq!(e.eligible(),mask==127);
+        }
+    }
+    #[test]
+    fn umcl_v27_reclamation_defaults_fail_closed(){
+        assert_eq!(Evidence::default().blockers(),127);
+        assert!(!Evidence::default().eligible());
     }
     #[test]
     fn umcl_v27_retirement_regression_is_sticky(){
