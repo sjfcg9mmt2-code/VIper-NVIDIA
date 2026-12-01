@@ -1294,6 +1294,22 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if all == 1 || recorded.changed {
+        if crate::asked_for!("VICTORY_V26_RESOLUTION") {
+            // The tagged camera extent may be smaller than its allocated
+            // texture. Report both; neither the desktop nor menu size
+            // alone establishes what DLSS actually receives.
+            let dimensions: Vec<_> = textures.iter().enumerate().filter_map(|(slot, entry)| {
+                let (texture, _) = entry.as_ref()?;
+                // SAFETY: live host texture already prepared for DLSS.
+                let desc = unsafe { texture.GetDesc() };
+                Some((slot, desc.Width, desc.Height))
+            }).collect();
+            tracing::info!(render = ?camera.render, output = ?camera.output,
+                motion = ?camera.motion_size(), allocations = ?dimensions,
+                effective_mode = plan::sl_mode_name(recorded.mode),
+                requested_mode = plan.asked.mode.name(), optimal = ?recorded.optimal,
+                "V26 DLSS tagged extents and host texture dimensions");
+        }
         tracing::info!(
             render = ?camera.render,
             output = ?camera.output,
@@ -1373,6 +1389,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         let code = unsafe { optimal_of(&options, &mut settings) };
         let size = (code == 0 && settings.optimal_render_width > 0)
             .then_some([settings.optimal_render_width, settings.optimal_render_height]);
+        if size.is_none() && crate::asked_for!("VICTORY_V26_RESOLUTION") {
+            tracing::warn!(output = ?output, mode = plan::sl_mode_name(mode), code,
+                width = settings.optimal_render_width, height = settings.optimal_render_height,
+                "V26 DLSS SDK optimal settings unavailable (cached for this output and mode)");
+        }
         calls.optimal.push((output, mode, size));
         size
     };
