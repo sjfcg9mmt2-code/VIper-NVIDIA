@@ -189,6 +189,38 @@ fn v11_lighting() -> bool {
 }
 
 static V11_ROLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+// Counts of the work actually recorded, not a shader timing estimate.
+static V25_LIGHT: [[AtomicU64; 4]; 4] = [const { [const { AtomicU64::new(0) };4] };4];
+
+fn light_role(role: Role) -> usize {
+    match role { Role::Radiance => 0, Role::Resolve => 1, Role::Air => 2, Role::Miss => 3 }
+}
+
+fn groups_count(x: u32,y: u32,z: u32) -> u64 {
+    u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z))
+}
+
+#[cfg(test)]
+#[test]
+fn v25_light_work_census_counts_groups_without_overflow() {
+    assert_eq!(light_role(Role::Radiance),0);
+    assert_eq!(light_role(Role::Miss),3);
+    assert_eq!(groups_count(20,45,1),900);
+    assert_eq!(groups_count(0,1,1),0);
+    assert_eq!(groups_count(u32::MAX,u32::MAX,u32::MAX),u64::MAX);
+}
+
+pub(crate) fn v25_light_log(frames: f64) {
+    if !crate::asked_for!("VICTORY_V25_LIGHTING") { return; }
+    for (role,counts) in ["radiance","diffuse","air","reflection"].into_iter().zip(&V25_LIGHT) {
+        let [passes,dispatches,groups,limited] = counts.each_ref().map(|n|n.swap(0,AtomicOrdering::Relaxed));
+        if passes == 0 { continue; }
+        tracing::info!(role, passes_per_frame=passes as f64/frames,
+            dispatches_per_frame=dispatches as f64/frames, groups_per_frame=groups as f64/frames,
+            limit_only_passes=limited, ambient_air=air(), once=once(),
+            "V25 lighting workload census (not luminance or GPU timing)");
+    }
+}
 pub(crate) fn v11_log(frames: f64) {
     let c = std::array::from_fn::<_, 4, _>(|i| V11_ROLES[i].swap(0, AtomicOrdering::Relaxed) as f64 / frames);
     tracing::info!("V11 lighting per frame: {:.2} radiance, {:.2} diffuse, {:.2} air, {:.2} reflection passes; local transport={}",
@@ -1104,6 +1136,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let first_history = feedback && role == Role::Radiance && !KEPT.load(Ordering::Relaxed);
     words[11] = if first_history { 2.0f32 } else if feedback || once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
+    let role_index = light_role(role);
+    let census = crate::asked_for!("VICTORY_V25_LIGHTING");
+    let mut dispatched = 0u64;
+    let mut groups = 0u64;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
@@ -1115,12 +1151,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let mut run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             uav_barrier(l);
+            if census {
+                dispatched += 1;
+                groups = groups.saturating_add(groups_count(x,y,z));
+            }
         };
-        let gather = || {
+        let gather = |run: &mut dyn FnMut(&ID3D12PipelineState,u32,u32,u32)| {
             if crate::host::v118_enabled("aggregate") {
                 run(&pass.aggregate,4,9,1);
                 crate::host::v118_count(0,1);
@@ -1153,7 +1193,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    gather();
+                    gather(&mut run);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 if crate::host::v117_enabled("shadow") { crate::host::v117_count(1, 1); }
@@ -1175,13 +1215,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     if crate::host::v118_enabled("spatial") { crate::host::v118_count(3,1); }
                 } else {
                     run(&pass.place, 8, 9, 1);
-                    gather();
+                    gather(&mut run);
                     run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 }
             }
         }
     }
-    let role_index = match role { Role::Radiance => 0, Role::Resolve => 1, Role::Air => 2, Role::Miss => 3 };
+    if census {
+        V25_LIGHT[role_index][0].fetch_add(1,AtomicOrdering::Relaxed);
+        V25_LIGHT[role_index][1].fetch_add(dispatched,AtomicOrdering::Relaxed);
+        V25_LIGHT[role_index][2].fetch_add(groups,AtomicOrdering::Relaxed);
+        V25_LIGHT[role_index][3].fetch_add(u64::from(views.limit_only),AtomicOrdering::Relaxed);
+    }
     V11_ROLES[role_index].fetch_add(1, AtomicOrdering::Relaxed);
     true
 }
