@@ -391,6 +391,17 @@ const FREE: usize = 10;
 const COMPUTE_WAITS: usize = 11;
 const WAITS: usize = 12;
 
+// A deliberately narrower diagnostic candidate than the legacy plan:
+// no state conversion, depth twins, deferred steps, card copies, tile
+// mappings, or known unresolved memory-value dependency. This is still
+// not proof that a recorded DIRECT list can execute on a COMPUTE queue.
+fn v26_compute_candidate(ask: &Ask<'_>, finished: u64) -> bool {
+    ask.title == Some(COMPUTE) && ask.holds == 0 && !ask.card && !ask.steps
+        && !ask.tiles && ask.after <= finished
+}
+
+static V26_COMPUTE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
 /// `card` and `steps` as there, `lists` its host lists, `finished` as there.
 pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
@@ -424,6 +435,15 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
             }
         }
     }
+    if crate::asked_for!("VICTORY_V26_QUEUEPLAN") && title == Some(COMPUTE) {
+        V26_COMPUTE[0].fetch_add(1, Relaxed);
+        if v26_compute_candidate(&ask, finished) {
+            V26_COMPUTE[1].fetch_add(1, Relaxed);
+            if placed.wait.is_none() {
+                V26_COMPUTE[2].fetch_add(1, Relaxed);
+            }
+        }
+    }
     if placed.engine == Engine::Compute {
         STATS[PLACED].fetch_add(1, Relaxed);
         if placed.wait.is_none() {
@@ -442,6 +462,11 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
 pub(crate) fn line(frames: f64) {
     if !on() {
         return;
+    }
+    if crate::asked_for!("VICTORY_V26_QUEUEPLAN") {
+        let [compute, eligible, no_wait] = V26_COMPUTE.each_ref().map(|n| n.swap(0, Relaxed));
+        tracing::info!(compute, eligible, no_wait, frames,
+            "V26 strict compute candidate census (planning only, no second execution queue)");
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     let waits: f64 = s[WAITS..].iter().sum();
@@ -491,6 +516,21 @@ mod tests {
             textures: &[],
             after: 0,
         }
+    }
+
+    #[test]
+    fn v26_compute_candidates_exclude_unresolved_dependencies_and_direct_only_work() {
+        let base = ask(10, Some(COMPUTE));
+        assert!(v26_compute_candidate(&base, 5));
+        for holds in [READ, STATE, TWINS, NOW] {
+            assert!(!v26_compute_candidate(&Ask { holds, ..ask(10, Some(COMPUTE)) }, 5));
+        }
+        assert!(!v26_compute_candidate(&Ask { card: true, ..ask(10, Some(COMPUTE)) }, 5));
+        assert!(!v26_compute_candidate(&Ask { steps: true, ..ask(10, Some(COMPUTE)) }, 5));
+        assert!(!v26_compute_candidate(&Ask { tiles: true, ..ask(10, Some(COMPUTE)) }, 5));
+        assert!(!v26_compute_candidate(&Ask { after: 6, ..ask(10, Some(COMPUTE)) }, 5));
+        assert!(v26_compute_candidate(&Ask { after: 5, ..ask(10, Some(COMPUTE)) }, 5));
+        assert!(!v26_compute_candidate(&ask(10, Some(0)), 5));
     }
 
     const DIRECT: Option<u32> = Some(0);
