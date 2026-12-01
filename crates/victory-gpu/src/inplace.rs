@@ -533,11 +533,14 @@ pub(crate) fn physical_spans(ranges: &[(usize, usize)]) -> Vec<PhysicalSpan> {
 /// Read the mapping table once, then drop its lock before any GPU wait.
 pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)]) -> bool {
     if writes.is_empty() || reads.is_empty() { return false; }
-    let v = views();
+    // Sort outside the mapping lock: the captured writer spans are immutable.
     // Most mappings belong to unrelated sections. Index the writer
     // generations once rather than comparing each read to every writer.
     let mut sorted = writes.to_vec();
     sorted.sort_unstable_by_key(|w| (w.generation, w.offset));
+    let indexed = crate::toggled!("VICTORY_V25_OWNERSHIP");
+    let prefix = if indexed { physical_prefix(&sorted) } else { Vec::new() };
+    let v = views();
     let mut scratch = Vec::new();
     let mut work = 0usize;
     const MAX_COMPARISONS: usize = 65_536;
@@ -546,7 +549,10 @@ pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)
         physical_spans_in(&v, from, to, &mut scratch);
         for read in &scratch {
             let first = sorted.partition_point(|w| w.generation < read.generation);
-            for w in sorted[first..].iter().take_while(|w| w.generation == read.generation && w.offset < read.end) {
+            let candidates = if indexed {
+                physical_candidates(&sorted, &prefix, *read)
+            } else { first..sorted.len() };
+            for w in sorted[candidates].iter().take_while(|w| w.generation == read.generation && w.offset < read.end) {
                 work += 1;
                 if w.aliases(*read) { return true; }
                 // Bounded CPU cost; cannot establish absence of conflict
@@ -556,6 +562,51 @@ pub(crate) fn physical_conflict(writes: &[PhysicalSpan], reads: &[(usize, usize)
         }
     }
     false
+}
+
+// Prefix maximum of end offsets, reset at each section generation.
+// This permits skipping all earlier spans whose end cannot overlap, even
+// when a long interval contains several short intervals.
+fn physical_prefix(sorted: &[PhysicalSpan]) -> Vec<u64> {
+    let mut last = None;
+    let mut max_end = 0;
+    sorted.iter().map(|w| {
+        if last != Some(w.generation) { last = Some(w.generation); max_end = 0; }
+        max_end = max_end.max(w.end);
+        max_end
+    }).collect()
+}
+
+fn physical_candidates(sorted: &[PhysicalSpan], prefix: &[u64], read: PhysicalSpan) -> std::ops::Range<usize> {
+    let first = sorted.partition_point(|w| w.generation < read.generation);
+    let end = sorted.partition_point(|w| (w.generation, w.offset) < (read.generation, read.end));
+    let begin = first + prefix[first..end].partition_point(|&max_end| max_end <= read.offset);
+    begin..end
+}
+
+#[cfg(test)]
+#[test]
+fn v25_physical_candidates_match_exhaustive_overlap_with_nested_spans() {
+    let mut state = 9u64;
+    let mut next = || { state = state.wrapping_mul(6364136223846793005).wrapping_add(1); state >> 32 };
+    let mut writers = Vec::new();
+    for _ in 0..4096 {
+        let generation = next()%7;
+        let offset = next()%65536;
+        let end = offset+1+next()%4096;
+        let virtual_start = offset as usize + (next()%3) as usize * 65536;
+        writers.push(PhysicalSpan{generation, offset, end, virtual_start});
+    }
+    writers.sort_unstable_by_key(|w| (w.generation, w.offset));
+    let prefix = physical_prefix(&writers);
+    for _ in 0..2048 {
+        let generation = next()%9;
+        let offset = next()%70000;
+        let end = offset+1+next()%2048;
+        let read = PhysicalSpan{generation,offset,end,virtual_start: offset as usize + (next()%3) as usize*65536};
+        assert_eq!(writers.iter().any(|w| w.aliases(read)),
+            writers[physical_candidates(&writers,&prefix,read)].iter().any(|w| w.aliases(read)));
+    }
 }
 
 /// A complete 64 KiB page backed by one registered section lifetime.
