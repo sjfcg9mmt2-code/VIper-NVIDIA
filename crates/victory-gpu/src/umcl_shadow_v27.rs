@@ -48,9 +48,87 @@ pub(crate) fn census(mut ranges:Vec<(u64,u64,u64)>)->Census{
     out
 }
 
+// A location key does not grant access or imply current contents. It names
+// a contiguous physical interval independently of the virtual address.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash,PartialOrd,Ord)]
+pub(crate) struct PhysicalRange{
+    pub(crate) generation:u64,
+    pub(crate) offset:u64,
+    pub(crate) len:u64,
+}
+impl PhysicalRange{
+    pub(crate) fn new(generation:u64,offset:u64,len:u64)->Option<Self>{
+        if generation==0||len==0{return None;}
+        offset.checked_add(len)?;
+        Some(Self{generation,offset,len})
+    }
+    pub(crate) fn contains(self,other:Self)->bool{
+        self.generation==other.generation&&self.offset<=other.offset
+            &&self.offset+self.len>=other.offset+other.len
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct ViewIdentity{
+    pub(crate) start:u64,
+    pub(crate) len:u64,
+    pub(crate) physical:Option<PhysicalRange>,
+}
+impl ViewIdentity{
+    pub(crate) fn classify(self,current:Option<PhysicalRange>)->IdentityState{
+        match (self.physical,current){
+            (Some(a),Some(b)) if a==b=>IdentityState::Same,
+            (Some(_),_)=>IdentityState::Changed,
+            (None,Some(_))=>IdentityState::NewlyKnown,
+            (None,None)=>IdentityState::Unknown,
+        }
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum IdentityState{Same,Changed,NewlyKnown,Unknown}
+
+// Reuse is a later ownership decision, never a consequence of key equality.
+// Count only equal physical intervals and equal host resource width/class.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub(crate) struct CandidateKey{
+    pub(crate) physical:PhysicalRange,
+    pub(crate) width:u64,
+    pub(crate) class:u8,
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn umcl_shadow_identity_separates_address_and_generation(){
+        let p=PhysicalRange::new(1,100,64).unwrap();
+        let a=ViewIdentity{start:1000,len:64,physical:Some(p)};
+        let b=ViewIdentity{start:2000,len:64,physical:Some(p)};
+        assert_ne!(a,b);
+        assert_eq!(a.classify(b.physical),IdentityState::Same);
+        assert_eq!(a.classify(PhysicalRange::new(2,100,64)),IdentityState::Changed);
+        assert_eq!(a.classify(None),IdentityState::Changed);
+        assert_eq!(ViewIdentity{physical:None,..a}.classify(Some(p)),IdentityState::NewlyKnown);
+        assert_eq!(ViewIdentity{physical:None,..a}.classify(None),IdentityState::Unknown);
+    }
+    #[test]
+    fn umcl_shadow_physical_range_checked_and_exact(){
+        assert!(PhysicalRange::new(0,0,1).is_none());
+        assert!(PhysicalRange::new(1,u64::MAX,1).is_none());
+        assert!(PhysicalRange::new(1,0,0).is_none());
+        let outer=PhysicalRange::new(1,100,64).unwrap();
+        assert!(outer.contains(PhysicalRange::new(1,120,44).unwrap()));
+        assert!(!outer.contains(PhysicalRange::new(1,120,45).unwrap()));
+        assert!(!outer.contains(PhysicalRange::new(2,120,44).unwrap()));
+    }
+    #[test]
+    fn umcl_shadow_candidate_keys_never_mix_layouts_or_generations(){
+        let physical=PhysicalRange::new(1,0,100).unwrap();
+        let key=CandidateKey{physical,width:256,class:0};
+        assert_ne!(key,CandidateKey{width:65536,..key});
+        assert_ne!(key,CandidateKey{class:1,..key});
+        assert_ne!(key,CandidateKey{physical:PhysicalRange::new(2,0,100).unwrap(),..key});
+    }
     #[test]
     fn umcl_shadow_exact_nested_adjacent_and_disjoint(){
         assert_eq!(uncovered((0,100),[(70,90),(10,20),(18,35),(35,40),(12,13),(100,120)].into_iter()),
