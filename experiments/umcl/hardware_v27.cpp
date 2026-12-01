@@ -113,9 +113,50 @@ static void pool_case(ID3D12Device* d,IDXGIAdapter3* a,D3D12_HEAP_TYPE type,bool
     std::printf("PASS V27 %s pooled backing: %llu flights, %llu partial spans, %llu bytes uploaded, %llu bytes verified, %.3f s\n",
       type==D3D12_HEAP_TYPE_UPLOAD?"staged":"GPU upload",done,patch,up,down,seconds);
 }
+// Compare fresh committed GPU backing against fixed reusable slots.
+// Same copy/compute/copy workload, payload, fences, and verification in
+// both arms. The pool retains whole resources, not overlapping placed
+// resources; no aliasing barriers or title descriptor lifetime are implied.
+static void allocation_case(ID3D12Device* d,IDXGIAdapter3* a,bool reuse){
+    constexpr unsigned lanes=4, rounds=64;
+    const UINT64 bytes=256*1024;
+    require_budget(a,3*lanes*bytes,3*lanes*bytes);
+    Shader shader(d);
+    std::vector<std::unique_ptr<PoolFlight>> slots;
+    for(unsigned i=0;i<lanes;++i)slots.push_back(std::make_unique<PoolFlight>(d,bytes,D3D12_HEAP_TYPE_UPLOAD));
+    uint64_t seed=0x8728fc791ULL;
+    double allocation_ms=0;
+    UINT64 allocations=lanes;
+    auto start=Clock::now();
+    for(unsigned r=0;r<rounds;++r){
+        for(unsigned i=0;i<lanes;++i){
+            auto& p=*slots[i];
+            if(p.pending)throw std::runtime_error("reuse before completed readback");
+            if(!reuse&&r!=0){
+                auto began=Clock::now();
+                // All three queue operations have retired via collect.
+                // Release only this slot's old default resource.
+                p.backing.Reset();
+                p.backing=make_buffer(d,bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,true);
+                allocation_ms+=std::chrono::duration<double,std::milli>(Clock::now()-began).count();
+                ++allocations;
+            }
+            // Full identical payload each time, not a partial update of
+            // a freshly allocated buffer. V27 stage 2 covers partial writes.
+            p.submit(shader,0,i,seed);
+        }
+        for(auto& p:slots)p->collect();
+    }
+    CHECK(d->GetDeviceRemovedReason());
+    auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    std::printf("BENCH 4I %s total_ms=%.3f replacement_alloc_ms=%.3f backing_allocations=%llu verified_bytes=%llu flights=%u\n",
+        reuse?"fence_retired_slots":"fresh_committed",elapsed,allocation_ms,allocations,
+        UINT64(rounds)*lanes*bytes,rounds*lanes);
+}
 int main(int argc,char** argv){
  try{
     bool stress=argc>1&&std::strcmp(argv[1],"--stress")==0;
+    bool compare=argc>1&&std::strcmp(argv[1],"--compare")==0;
     ComPtr<ID3D12Debug> debug;
     bool debug_on=SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
     if(debug_on)debug->EnableDebugLayer();
@@ -135,6 +176,12 @@ int main(int argc,char** argv){
     }
     if(!d)throw std::runtime_error("no NVIDIA hardware D3D12 adapter");
     ComPtr<IDXGIAdapter3> a;CHECK(adapter.As(&a));report(a.Get(),"initial");
+    if(compare){
+        allocation_case(d.Get(),a.Get(),false);
+        allocation_case(d.Get(),a.Get(),true);
+        CHECK(d->GetDeviceRemovedReason());debug_errors(d.Get());report(a.Get(),"final");
+        std::puts("PASS V27 4I isolated GPU allocation benchmark");return 0;
+    }
     pool_case(d.Get(),a.Get(),D3D12_HEAP_TYPE_UPLOAD,stress);
 #if defined(UMCL_GPU_UPLOAD)
     D3D12_FEATURE_DATA_D3D12_OPTIONS16 opt{};
