@@ -8,6 +8,10 @@ param(
     [switch]$V26,
     [switch]$V27Observe,
     [switch]$V27Shadow,
+    [switch]$V27Reuse,
+    [switch]$V27Writes,
+    [switch]$V27Snapshots,
+    [switch]$V27RetirePool,
     [ValidateSet('Ownership','SelectiveWait','Snapshot','Resolution','Pipeline','Readback','Streaming')][string[]]$DisableV26 = @(),
     [switch]$V26QueuePlan,
     [ValidateSet('Baseline','Air','Diffuse','Reflection')][string]$V26LightingProbe = 'Baseline',
@@ -150,6 +154,12 @@ if ($V27Observe -and -not $CanonicalArena) {
 }
 $more.VICTORY_V27_OBSERVE = if ($V27Observe) { '1' } else { '0' }
 $more.VICTORY_V27_SHADOW = if ($V27Shadow) { '1' } else { '0' }
+if ($V27Reuse -and -not $V27Shadow) { throw '-V27Reuse requires -V27Shadow.' }
+$more.VICTORY_V27_REUSE = if ($V27Reuse) { '1' } else { '0' }
+$more.VICTORY_V27_WRITES = if ($V27Writes) { '1' } else { '0' }
+$more.VICTORY_V27_SNAPSHOTS = if ($V27Snapshots) { '1' } else { '0' }
+$more.VICTORY_V27_RETIRE_POOL = if ($V27RetirePool) { '1' } else { '0' }
+
 if ($V27Shadow) { Write-Host 'V27 shadow interval planner and mirror census enabled.' }
 if ($V27Observe) { Write-Host 'V27 retirement and mapping audit enabled; recycling disabled; not an FPS benchmark.' }
 if ($V25 -and (-not $V24 -or $Umcl -ne '1')) { throw '-V25 requires -V24 -Umcl 1.' }
