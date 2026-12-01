@@ -178,6 +178,56 @@ impl Ledger {
         self.pending_pages += 1;
         Ok(Ticket { page: id, serial })
     }
+    // A range reservation either succeeds for every page or rolls back all
+    // its provisional reservations. Two virtual aliases of the same physical
+    // page are rejected as Busy rather than accidentally issuing two writes.
+    // Ticket serials consumed by rollback are intentionally never recycled.
+    pub fn plan_range(&mut self, address: u64, bytes: u64, access: Access) -> Result<Vec<Ticket>, Error> {
+        Self::address(address)?;
+        if bytes == 0 { return Err(Error::Empty); }
+        if bytes % PAGE != 0 { return Err(Error::Alignment); }
+        address.checked_add(bytes - 1).ok_or(Error::Overflow)?;
+        let mut tickets = Vec::new();
+        for offset in (0..bytes).step_by(PAGE as usize) {
+            match self.plan(address + offset, access) {
+                Ok(t) => tickets.push(t),
+                Err(e) => {
+                    for t in tickets.drain(..) { self.cancel(t).expect("unsubmitted range reservation"); }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(tickets)
+    }
+    fn unique_tickets(tickets: &[Ticket]) -> Result<(), Error> {
+        if tickets.is_empty() { return Err(Error::Empty); }
+        let mut seen = std::collections::HashSet::with_capacity(tickets.len());
+        for t in tickets {
+            if !seen.insert(t.page) { return Err(Error::InvalidTicket); }
+        }
+        Ok(())
+    }
+    // Publish one actual submission fence for a batch. Validate all entries
+    // first so a malformed batch cannot partly change its submission state.
+    pub fn submit_batch(&mut self, tickets: &[Ticket], fence: Fence) -> Result<(), Error> {
+        Self::unique_tickets(tickets)?;
+        if fence.value == 0 || fence.value == u64::MAX { return Err(Error::Fence); }
+        for &t in tickets {
+            if self.pending(t)?.fence.is_some() { return Err(Error::AlreadySubmitted); }
+        }
+        for &t in tickets { self.submitted(t, fence)?; }
+        Ok(())
+    }
+    pub fn complete_batch(&mut self, tickets: &[Ticket], completed: Fence) -> Result<(), Error> {
+        Self::unique_tickets(tickets)?;
+        for &t in tickets {
+            let expected = self.pending(t)?.fence.ok_or(Error::NotSubmitted)?;
+            if completed.queue != expected.queue || completed.value < expected.value
+                || completed.value == u64::MAX { return Err(Error::Fence); }
+        }
+        for &t in tickets { self.complete(t, completed)?; }
+        Ok(())
+    }
     fn pending(&self, t: Ticket) -> Result<Pending, Error> {
         self.pages.get(&t.page).and_then(|p| p.pending).filter(|p| p.serial == t.serial)
             .ok_or(Error::InvalidTicket)
@@ -339,6 +389,42 @@ mod tests {
         l.evict(last, Side::Host).unwrap();
         l.unmap(last).unwrap();
         assert_eq!(l.snapshot().committed, [size - PAGE, 0]);
+    }
+    #[test]
+    fn range_rollback_and_batch_completion() {
+        let mut l = Ledger::new(4 * PAGE, 2 * PAGE);
+        l.map_range(0, 4 * PAGE, Side::Host).unwrap();
+        let before = l.snapshot();
+        assert_eq!(l.plan_range(0, 3 * PAGE, Access::CopyTo(Side::Device)), Err(Error::Budget));
+        assert_eq!(l.snapshot(), before);
+        let ts = l.plan_range(0, 2 * PAGE, Access::CopyTo(Side::Device)).unwrap();
+        assert_eq!(l.submit_batch(&[ts[0], ts[0]], fence(7)), Err(Error::InvalidTicket));
+        l.submit_batch(&ts, fence(7)).unwrap();
+        assert_eq!(l.complete_batch(&ts, fence(6)), Err(Error::Fence));
+        assert_eq!(l.version(0, Side::Device), Ok(None));
+        assert_eq!(l.version(PAGE, Side::Device), Ok(None));
+        l.complete_batch(&ts, fence(7)).unwrap();
+        assert_eq!(l.version(0, Side::Device), Ok(Some(1)));
+        assert_eq!(l.version(PAGE, Side::Device), Ok(Some(1)));
+    }
+    #[test]
+    fn repeated_churn_keeps_budget_and_lifetimes_consistent() {
+        let mut l = Ledger::new(64 * PAGE, 64 * PAGE);
+        for iteration in 0..1024_u64 {
+            let addr = (iteration % 64) * PAGE;
+            l.map_range(addr, PAGE, Side::Host).unwrap();
+            let a = l.plan(addr, Access::CopyTo(Side::Device)).unwrap();
+            l.submitted(a, Fence { queue: 3, value: iteration + 1 }).unwrap();
+            l.complete(a, Fence { queue: 3, value: iteration + 1 }).unwrap();
+            let b = l.plan(addr, Access::Write(Side::Device)).unwrap();
+            l.submitted(b, Fence { queue: 7, value: iteration + 1 }).unwrap();
+            l.complete(b, Fence { queue: 7, value: iteration + 1 }).unwrap();
+            assert_eq!(l.version(addr, Side::Device), Ok(Some(2)));
+            l.evict(addr, Side::Host).unwrap();
+            l.unmap(addr).unwrap();
+            assert_eq!(l.snapshot(), Snapshot { physical_pages: 0, mapped_pages: 0,
+                committed: [0, 0], pending_pages: 0 });
+        }
     }
     #[test]
     fn alias_unmap_reclaims_only_last_binding() {
