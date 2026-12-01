@@ -252,8 +252,16 @@ mod tests{
         for versioned in [false,true]{
             let mut host=vec![0u8;PAGE as usize];
             let mut device=vec![0u8;PAGE as usize];
-            let mut copied=0u64;
+            let mut copied=PAGE;
             let began=std::time::Instant::now();
+            // Explicit initial full synchronization in both arms.
+            device.copy_from_slice(&host);
+            if versioned{
+                let ticket=ledger.plan(PAGE,Access::CopyTo(Side::Device)).unwrap();
+                let fence=Fence{queue:2,value:1};
+                ledger.submitted(ticket,fence).unwrap();
+                ledger.complete(ticket,fence).unwrap();
+            }
             for i in 1..=ROUNDS{
                 let at=(i as usize*97)%(PAGE as usize-64);
                 let alias=if i%2==0{PAGE}else{2*PAGE};
@@ -264,9 +272,10 @@ mod tests{
                     ledger.submitted(ticket,fence).unwrap();
                     ledger.complete(ticket,fence).unwrap();
                     let ticket=ledger.plan(alias,Access::CopyTo(Side::Device)).unwrap();
-                    let fence=Fence{queue:2,value:i};
-                    // Both arrays start identical; only this proven dirty
-                    // span changed. Complete only after the simulated copy.
+                    let fence=Fence{queue:2,value:i+1};
+                    // The device was fully initialized and synchronized
+                    // before the loop; only this proven dirty span changed.
+                    // Complete only after the simulated copy.
                     device[at..at+64].copy_from_slice(&host[at..at+64]);copied+=64;
                     ledger.submitted(ticket,fence).unwrap();
                     ledger.complete(ticket,fence).unwrap();
