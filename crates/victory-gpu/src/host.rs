@@ -3145,11 +3145,7 @@ fn canonical_writes(back: &[Declared], texture_back_ranges: &[(usize, usize)], w
 // The old dependency machinery knows virtual addresses and per-Shadow
 // ownership. A different view of the same physical bytes needs the old
 // writer to land before the CPU prepares that view's next GPU copy.
-fn canonical_blocked(runs: &[&HostList]) -> bool {
-    if !canonical_ownership() { return false; }
-    // Defer cloning the writer set until after checking for an opaque step.
-    // An opaque step still requires the same conservative wait.
-    if line().physical_writes.is_empty() { return false; }
+fn canonical_ranges(runs: &[&HostList]) -> Option<Vec<(usize, usize)>> {
     let mut ranges = Vec::new();
     let mut add = |at: usize, len: usize| {
         if len != 0 { ranges.push((at, at.saturating_add(len))); }
@@ -3164,14 +3160,53 @@ fn canonical_blocked(runs: &[&HostList]) -> bool {
                 Step::Plane((at, len), _) => add(*at, *len),
                 Step::Host(_, (from, to)) => add(*from, to.saturating_sub(*from)),
                 Step::Placed(p) => { add(p.src, p.len); add(p.dst, p.len); }
-                Step::Run(_) => return true,
+                Step::Run(_) => return None,
             }
         }
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, ranges);
+    Some(joined)
+}
+
+fn canonical_blocked(runs: &[&HostList]) -> bool {
+    if !canonical_ownership() || line().physical_writes.is_empty() { return false; }
+    let Some(joined) = canonical_ranges(runs) else { return true; };
     let writes = line().physical_writes.clone();
     crate::inplace::physical_conflict(&writes, &joined)
+}
+
+// The relay owns all CPU copy-back. Capture immutable flight identities
+// under LINE, then resolve mappings with LINE unlocked (no lock inversion).
+// A landing already in progress or an opaque operation uses the old settle.
+fn v26_canonical_target(runs: &[&HostList]) -> Option<u64> {
+    if !relay_exact() || !crate::asked_for!("VICTORY_V26_SELECTIVEWAIT") { return None; }
+    let ranges = canonical_ranges(runs)?;
+    let flights = {
+        let line = line();
+        if line.settling { return None; }
+        line.line.iter().filter_map(|item| match item {
+            Late::Run(flight) => Some((flight.fence, flight.physical_writes.clone())),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    // Latest conflicting flight in ordered submission sequence. If the
+    // aggregate reported only a budget fallback, keep the full settle.
+    flights.iter().rev().find(|(_, writes)| crate::inplace::physical_conflict(writes, &ranges))
+        .map(|(fence, _)| *fence)
+}
+
+fn v26_prefix_landed(settling: bool, fences: impl Iterator<Item = u64>, target: u64) -> bool {
+    !settling && !fences.into_iter().any(|fence| fence <= target)
+}
+
+#[cfg(test)]
+#[test]
+fn v26_selective_wait_requires_cpu_landing_not_just_fence_completion() {
+    assert!(!v26_prefix_landed(true, [30, 40].into_iter(), 20));
+    assert!(!v26_prefix_landed(false, [20, 30].into_iter(), 20));
+    assert!(v26_prefix_landed(false, [30, 40].into_iter(), 20));
+    assert!(v26_prefix_landed(false, std::iter::empty(), 20));
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -6463,7 +6498,30 @@ impl Host {
             if count.is_power_of_two() {
                 tracing::info!(count, "V24 canonical ownership: waiting for physical alias writer");
             }
-            self.settle(&mut submitted, WHY_STALE);
+            if let Some(target) = v26_canonical_target(runs) {
+                let began = std::time::Instant::now();
+                relay_wait(WHY_STALE, |line| {
+                    v26_prefix_landed(line.settling, line.line.iter().filter_map(|item| match item {
+                        Late::Run(flight) => Some(flight.fence),
+                        _ => None,
+                    }), target)
+                });
+                // Re-resolve current mappings and all remaining writers.
+                // If any conflict or conservative fallback remains, settle
+                // exactly as before. A GPU fence alone never releases CPU ownership.
+                let fallback = canonical_blocked(runs);
+                static PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let counter = if fallback { &FALLBACK } else { &PARTIAL };
+                let count = counter.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                if count.is_power_of_two() {
+                    tracing::info!(count, target, fallback, wait_us = began.elapsed().as_micros() as u64,
+                        "V26 canonical selective landing wait");
+                }
+                if fallback { self.settle(&mut submitted, WHY_STALE); }
+            } else {
+                self.settle(&mut submitted, WHY_STALE);
+            }
         }
         let own = if late { self.card_steps(runs) } else { None };
         ahead.part(12);
