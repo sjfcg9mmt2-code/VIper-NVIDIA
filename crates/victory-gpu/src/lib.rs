@@ -81,6 +81,10 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+// V27 architecture candidate: compile under tests until the physical backing
+// and submission adapters have been validated. Production path is unchanged.
+#[cfg(test)]
+mod umcl_v27;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
