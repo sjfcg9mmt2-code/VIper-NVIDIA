@@ -163,6 +163,12 @@ fn migration_capacity(bytes: u64) -> Option<u64> {
 }
 
 fn migration_pressure() -> bool {
+    if crate::toggled!("VICTORY_V25_MIGRATION") {
+        // Keep the emergency floor. Moderate pressure may reuse a
+        // retired allocation but may not grow the migration pool.
+        return crate::residency::critical_commit()
+            || crate::residency::headroom().is_none_or(|n| n < 1536 << 20);
+    }
     crate::residency::pressured()
         || crate::residency::headroom().is_some_and(|n| n < 1536 << 20)
 }
@@ -191,9 +197,21 @@ fn migrate(host: &Host, source: &ID3D12Resource, bytes: u64) -> Option<Migration
     let capacity = migration_capacity(bytes)?;
     let mut pool = MIGRATION_SPARE.lock().unwrap_or_else(|e| e.into_inner());
     let [budget, used, ..] = host.video_memory()?;
+    let reuse = pool.iter().enumerate().filter(|(_, m)| m.capacity >= capacity)
+        .min_by_key(|(_, m)| m.capacity).map(|(i, _)| i);
+    // Existing capacity is already included in reported usage. Never
+    // charge its full allocation twice, but preserve the local reserve.
+    let v25 = crate::toggled!("VICTORY_V25_MIGRATION");
+    if v25 && crate::residency::pressured() && reuse.is_none() {
+        migration_stat(&MIGRATION_FALLBACK, "V25 growth blocked by pressure", bytes);
+        return None;
+    }
     // Deliberately conservative for reused slots too. Budget samples may lag;
     // the two-slot hard limit bounds all live and cached local allocations.
-    if !migration_admit(capacity, budget, used.saturating_add(128 << 20)) {
+    let admitted = if v25 && reuse.is_some() {
+        used.saturating_add(128 << 20) <= budget.saturating_sub((budget / 10).max(512 << 20))
+    } else { migration_admit(capacity, budget, used.saturating_add(128 << 20)) };
+    if !admitted {
         pool.clear();
         migration_stat(&MIGRATION_FALLBACK, "local budget", bytes);
         return None;
@@ -205,8 +223,7 @@ fn migrate(host: &Host, source: &ID3D12Resource, bytes: u64) -> Option<Migration
         let queue = QUEUE.get_or_init(|| host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default()
         }).ok()).as_ref()?;
-        let fit = pool.iter().enumerate().filter(|(_, m)| m.capacity >= capacity)
-            .min_by_key(|(_, m)| m.capacity).map(|(i, _)| i);
+        let fit = reuse;
         let (mut slot, reused) = if let Some(i) = fit {
             let m = pool.swap_remove(i);
             m.allocator.Reset().ok()?;
@@ -272,7 +289,57 @@ fn kept() -> u64 {
     let normal = if on_card() { 256 << 20 } else { 768 << 20 };
     static V24: OnceLock<bool> = OnceLock::new();
     let enabled = *V24.get_or_init(|| std::env::var_os("VICTORY_V24_MEMORY_PRESSURE").is_some_and(|v| v == "1"));
+    if crate::toggled!("VICTORY_V25_MEMORY") {
+        return v25_spare_limit(normal, crate::residency::headroom(), crate::residency::pressured());
+    }
     spare_limit(normal, crate::residency::headroom(), enabled)
+}
+
+fn v25_spare_limit(normal: u64, headroom: Option<u64>, pressure: bool) -> u64 {
+    match headroom {
+        Some(n) if n < 1536 << 20 => normal.min(64 << 20),
+        Some(n) if n < 4 << 30 || pressure => normal.min(256 << 20),
+        _ if pressure => normal.min(256 << 20),
+        _ => normal,
+    }
+}
+
+fn v25_trim_spare(spare: &mut Vec<Memory>, limit: u64) -> Vec<Memory> {
+    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    let mut total = spare.iter().map(|m| m.size).sum::<u64>();
+    let mut gone = Vec::new();
+    while total > limit && !spare.is_empty() {
+        let m = spare.remove(0);
+        total -= m.size;
+        gone.push(m);
+    }
+    gone
+}
+
+pub(super) fn trim_idle() {
+    if !crate::toggled!("VICTORY_V25_MEMORY") { return; }
+    let gone = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        v25_trim_spare(&mut spare, kept())
+    };
+    if !gone.is_empty() {
+        let bytes = gone.iter().map(|m| m.size).sum::<u64>();
+        tracing::info!(bytes, "V25 retired submission upload buffers trimmed");
+    }
+    drop(gone);
+    if migration_pressure() {
+        let gone = std::mem::take(&mut *MIGRATION_SPARE.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(gone);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v25_upload_spare_limits_preserve_emergency_floor() {
+    let normal = 768 << 20;
+    assert_eq!(v25_spare_limit(normal, Some(0), true), 64 << 20);
+    assert_eq!(v25_spare_limit(normal, Some(3 << 30), true), 256 << 20);
+    assert_eq!(v25_spare_limit(normal, Some(8 << 30), false), normal);
 }
 
 fn spare_limit(normal: u64, headroom: Option<u64>, enabled: bool) -> u64 {
@@ -331,6 +398,12 @@ pub(super) fn give_back(mut memory: Memory) {
     }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
+    if crate::toggled!("VICTORY_V25_MEMORY") {
+        let gone = v25_trim_spare(&mut spare, kept());
+        drop(spare);
+        drop(gone);
+        return;
+    }
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
