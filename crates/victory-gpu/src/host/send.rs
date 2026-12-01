@@ -466,6 +466,45 @@ fn v24_dirty_plan_pair_chunks_match_reference() {
 
 static V21_OVERLAP_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+static V25_SEND: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(super) fn v25_log(frames: f64) {
+    if !crate::asked_for!("VICTORY_V25_UPLOAD") { return; }
+    let [before,after,ready,waited] = V25_SEND.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+    tracing::info!(bulk_regions_per_frame=before as f64/frames, bulk_commands_per_frame=after as f64/frames,
+        migration_ready=ready, migration_waited=waited, "V25 upload commands and completed migration waits");
+}
+
+// Coalesce only a contiguous source and destination within one shadow.
+// No padding bytes, unwritten bytes or other resources are introduced.
+fn contiguous_uploads(runs: &[(usize,u64,usize)], mut emit: impl FnMut(usize,u64,usize)) -> usize {
+    let mut i = 0;
+    let mut count = 0;
+    while i < runs.len() {
+        let (dst,src,mut n) = runs[i];
+        i += 1;
+        while let Some(&(d,s,len)) = runs.get(i) {
+            if dst.checked_add(n) != Some(d) || src.checked_add(n as u64) != Some(s) { break; }
+            let Some(joined) = n.checked_add(len) else { break; };
+            n = joined;
+            i += 1;
+        }
+        emit(dst,src,n);
+        count += 1;
+    }
+    count
+}
+
+#[cfg(test)]
+#[test]
+fn v25_upload_coalescing_preserves_exact_bytes_and_padding() {
+    let runs = [(0,0,16),(16,16,16),(32,48,16),(48,64,16),(80,80,16),(96,80,16)];
+    let mut out = Vec::new();
+    assert_eq!(contiguous_uploads(&runs, |d,s,n|out.push((d,s,n))),4);
+    assert_eq!(out,[(0,0,32),(32,48,32),(80,80,16),(96,80,16)]);
+    assert_eq!(contiguous_uploads(&[], |_,_,_|panic!("empty")),0);
+}
+
 pub(super) fn v21_overlap_rounds() -> u64 {
     V21_OVERLAP_ROUNDS.swap(0, Ordering::Relaxed)
 }
@@ -694,9 +733,18 @@ impl Own {
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
-                // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+            if crate::asked_for!("VICTORY_V25_UPLOAD") {
+                let commands = contiguous_uploads(&copy.runs, |a,from,n| {
+                    // SAFETY: the caller's; same resource and exact contiguous ranges.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer,a as u64,source,from,n as u64) };
+                });
+                V25_SEND[0].fetch_add(copy.runs.len() as u64,Ordering::Relaxed);
+                V25_SEND[1].fetch_add(commands as u64,Ordering::Relaxed);
+            } else {
+                for &(a, from, n) in &copy.runs {
+                    // SAFETY: the caller's; live buffers, ranges inside them.
+                    unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                }
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -750,6 +798,16 @@ impl Own {
     /// of the wait and do not wait on the CPU.
     pub(super) fn wait_migration(&self, host: &Host) {
         if let Some(slot) = &self.memory.migration {
+            // SAFETY: querying this live fence is thread-safe. UINT64_MAX
+            // means device removal, not a successfully completed copy.
+            if crate::asked_for!("VICTORY_V25_UPLOAD") {
+                let completed = unsafe { slot.fence.GetCompletedValue() };
+                if completed != u64::MAX && completed >= slot.value {
+                    V25_SEND[2].fetch_add(1,Ordering::Relaxed);
+                    return;
+                }
+                V25_SEND[3].fetch_add(1,Ordering::Relaxed);
+            }
             // SAFETY: the copy queue has already signalled this value.
             if let Err(e) = unsafe { host.queue.Wait(&slot.fence, slot.value) } {
                 fail(format_args!("V24 snapshot migration graphics wait failed: {e}"));
