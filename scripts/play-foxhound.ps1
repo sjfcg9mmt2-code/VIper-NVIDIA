@@ -199,6 +199,12 @@ $log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload switches: " + (($settings.GetEnumerator() | Where-Object { $_.Name -ne 'VICTORY_MENU_MORE_JSON' } | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
+# A menu preference is not a measured render resolution. The Series S
+# profile does not apply the Series X image patches; actual resource
+# dimensions must be obtained from the renderer/Streamline log.
+$resSummary = "Resolution request: console=$console menu_res=$Res native_1440_patch=$($settings.VICTORY_NATIVE_1440P) scene_1080_patch=$($settings.VICTORY_RENDER_1080P) dlss=$($settings.VICTORY_DLSS_MODE) (not measured input/output dimensions)"
+$writer.WriteLine("# $resSummary")
+Write-Host $resSummary
 if ($settings.ContainsKey('VICTORY_RAW_INPUT')) {
     $inputSummary = "Input requested: raw=$($settings.VICTORY_RAW_INPUT) raw_pad=$($settings.VICTORY_RAW_PAD) diagnostics=$($settings.VICTORY_RAW_INPUT_DIAGNOSTICS) capture=$($settings.VICTORY_MOUSE_CAPTURE) warp=$($settings.VICTORY_MOUSE_WARP)"
     $writer.WriteLine("# $inputSummary")
