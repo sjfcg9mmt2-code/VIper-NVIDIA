@@ -2574,6 +2574,8 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    // V27: potential raw-address reader until this recording is discarded.
+    v27_directory_recording: Option<crate::umcl_retire_v27::Recording>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -6649,6 +6651,13 @@ impl Host {
         // write-watch asking, refresh or snapshot consumes the directory.
         // No GPU waits or remapping callbacks while MEMORY is held.
         crate::memory::reconcile_submission(runs);
+        // Actual direct-fence completion, sampled under the submission lock.
+        // Not a retirement grant: other queues and directory snapshots still
+        // need independent coverage before any slot can be recycled.
+        if crate::umcl_retire_v27::requested() {
+            // SAFETY: the host fence is alive for this submission.
+            crate::umcl_retire_v27::sample(unsafe { self.fence.GetCompletedValue() });
+        }
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -6820,6 +6829,7 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            crate::umcl_retire_v27::signal(*submitted, signalled.is_ok());
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -6868,10 +6878,9 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signal = self.queue.Signal(&self.fence, *submitted);
+                crate::umcl_retire_v27::signal(*submitted, signal.is_ok());
+                let waited = signal.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -8122,6 +8131,14 @@ impl HostList {
             deferred.kept.push(root.clone().into());
         }
         self.used_pipeline(name);
+    }
+
+    pub(crate) fn note_v27_directory(&self) {
+        if !crate::umcl_retire_v27::requested() { return; }
+        let mut d = self.deferred();
+        if d.v27_directory_recording.is_none() {
+            d.v27_directory_recording = crate::umcl_retire_v27::Recording::start();
+        }
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
