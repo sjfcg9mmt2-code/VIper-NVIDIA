@@ -2339,6 +2339,30 @@ fn wide_refresh_each_with(n: usize, chunk: usize, work: impl Fn(usize) + Send + 
 pub(crate) fn wide_refresh_count(n: usize, chunk: usize, work: impl Fn(usize) -> bool + Send + Sync + 'static) -> u64 {
     assert!(chunk > 0);
     let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if crate::host::native_frame_enabled(2) {
+        let groups = n.div_ceil(chunk);
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let work = Arc::new(work);
+        let threads = (wide_threads() + 1).min(groups);
+        let jobs = (0..threads).map(|_| {
+            let (next, work, count) = (next.clone(), work.clone(), count.clone());
+            Box::new(move || {
+                let mut clean = 0u64;
+                loop {
+                    let group = next.fetch_add(1, Ordering::Relaxed);
+                    if group >= groups { break; }
+                    let start = group * chunk;
+                    for i in start..start.saturating_add(chunk).min(n) {
+                        clean += u64::from(work(i));
+                    }
+                }
+                // One statistic update per worker rather than per group.
+                count.fetch_add(clean, Ordering::Relaxed);
+            }) as Job
+        }).collect();
+        wide(jobs);
+        return count.load(Ordering::Relaxed);
+    }
     let out = count.clone();
     wide_each(n.div_ceil(chunk), move |group| {
         let start = group * chunk;

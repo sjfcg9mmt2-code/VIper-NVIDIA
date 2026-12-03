@@ -19,3 +19,16 @@ The 2026-12-03 run of commit 075b954 reached gameplay but contained no IC175 act
 For a measured performance run, the existing -DisableV25 Profile switch disables sampled GPU timestamp diagnostics without changing rendering settings. Test it separately when attribution matters. Retain the existing baseline and compare the same authorised workload, same resolution/quality and same scene. Do not disable required residency, memory hazard checks, or skip draws to obtain a higher FPS.
 
 The prior log shows roughly 50 ms moderate and 69 ms heavy periodic frame times, not a frame-level percentile measurement. A 30 FPS budget is 33.33 ms. The IC175 bridge is a native call-routing boundary, not the full Independent Core renderer and not by itself a throughput optimisation. CPU preparation, synchronization and GPU idle gaps need substantive further work; no stable 30 FPS claim is made. 
+
+## Native frame core candidate (opt-in)
+
+The active IC175 run confirmed native object creation, but CPU submission time still dominates. In the final gameplay interval, card-step planning was about 21–22 ms per frame and refreshes about 15–16 ms; these are periodic runtime statistics and not independent critical-path measurements. This candidate does not change guest execution, graphics state, shader coverage, resource ownership, or protection policy.
+
+- Ranges: compact sorted joined ranges in place instead of allocating a second vector at every join. Original overlap and adjacency predicates retained. Randomized comparison test.
+- Dependencies: index the immutable writer snapshot by start and prefix maximum end; query overlapping writers in original order. Newly appended writers are always scanned separately. Retain the old path for small sets and when disabled. Remove per-operation boxed iterators from dependency-level enumeration. Randomized exact interval oracle test.
+- Workers: aggregate unchanged refresh counts once per worker rather than once per group, keeping dynamic claims and join boundary.
+- FrontRefresh: extend grouped refresh accounting to the front-of-submission path, retaining every original predicate and texture refresh; record separate batch counters. Existing V118 group sizes unchanged.
+- Fill batching uses direct slice indexing instead of iterator skipping (same range).
+- NativeFrameCore enables the four workstreams and existing grouped refresh accounting. DisableNativeFrame accepts individual workstream names. All four are off by default. Log flags 15 indicates all requested, not a measured speedup. Independent native object routing remains separately opt-in.
+
+Validation: run the native_range_compaction_matches_reference, native_writer_index_matches_linear_oracle and grouped_refresh_count_matches_exact_visits tests; for the last test run once with VICTORY_NATIVE_FRAME_WORKERS=1 and once without. Run identical authorized scenes with and without NativeFrameCore, using the same resolution, shader cache and profiling setting. Capture frame pacing and correctness. Preserve b0f614e as the known active bridge baseline. No Windows compile or performance validation has been performed by the author. No claim of 30 FPS or full native memory integration is made.

@@ -3135,6 +3135,10 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
+    if native_frame_enabled(0) {
+        compact_sorted_ranges(ranges);
+        return;
+    }
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for &(from, to) in ranges.iter() {
         match out.last_mut() {
@@ -3143,6 +3147,65 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
         }
     }
     *ranges = out;
+}
+
+/// The opt-in frame candidate is independent of renderer quality and residency.
+pub(crate) fn native_frame_enabled(bit: usize) -> bool {
+    static FLAGS: OnceLock<u8> = OnceLock::new();
+    let flags = *FLAGS.get_or_init(|| {
+        let mut flags = 0u8;
+        for (bit, name) in ["RANGES", "DEPENDENCIES", "WORKERS", "FRONT_REFRESH"].iter().enumerate() {
+            if std::env::var_os(format!("VICTORY_NATIVE_FRAME_{name}")).is_some_and(|v| v == "1") {
+                flags |= 1 << bit;
+            }
+        }
+        tracing::info!(flags, "native frame core flags: ranges=1 dependencies=2 workers=4 front_refresh=8");
+        flags
+    });
+    flags & (1 << bit) != 0
+}
+
+// Input already sorted, exactly the original overlap/adjacency predicate.
+// No second allocation; preserve capacity for repeated callers.
+fn compact_sorted_ranges(ranges: &mut Vec<(usize, usize)>) {
+    let mut used = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if used > 0 && from <= ranges[used - 1].1 {
+            ranges[used - 1].1 = ranges[used - 1].1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
+        }
+    }
+    ranges.truncate(used);
+}
+
+#[cfg(test)]
+#[test]
+fn native_range_compaction_matches_reference() {
+    let mut seed = 42u64;
+    for n in [0usize, 1, 2, 17, 256, 4096] {
+        for _ in 0..20 {
+            let mut ranges = Vec::new();
+            for _ in 0..n {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let from = ((seed >> 32) as usize) % 8192;
+                let to = from + ((seed >> 20) as usize % 128);
+                ranges.push((from, to));
+            }
+            ranges.sort_unstable();
+            let mut expected: Vec<(usize, usize)> = Vec::new();
+            for &(from, to) in &ranges {
+                match expected.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => expected.push((from, to)),
+                }
+            }
+            compact_sorted_ranges(&mut ranges);
+            assert_eq!(ranges, expected);
+        }
+    }
 }
 
 /// Whether anything is in the air.
@@ -9563,19 +9626,47 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_refresh_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+        let n = spans.len() + due.len();
+        if native_frame_enabled(3) && v118_enabled("refresh") && n >= 256 {
+            let chunk = if n >= 2048 { 16 } else if n >= 1024 { 8 } else { 4 };
+            let began = std::time::Instant::now();
+            v118_count(9, n as u64);
+            v118_count(10, n.div_ceil(chunk) as u64);
+            let clean = crate::shadow::wide_refresh_count(n, chunk, move |i| {
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return false;
+                };
+                let (shadow, from, to) = &spans[i];
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    true
+                } else {
+                    Self::update(shadow, *from, *to);
+                    false
+                }
+            });
+            FLUSHES[2].fetch_add(clean, Ordering::Relaxed);
+            v118_count(11, began.elapsed().as_micros() as u64);
+            static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let total = BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            if total.is_power_of_two() {
+                tracing::info!(total, entries=n, clean, "native front refresh batches");
             }
-            Self::update(shadow, *from, *to);
-        });
+        } else {
+            crate::shadow::wide_refresh_each(n, move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                let (shadow, from, to) = &spans[i];
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Self::update(shadow, *from, *to);
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -9647,7 +9738,7 @@ impl Batch {
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+                for &(dst, src, len) in &fills[i * PART..(i * PART + PART).min(fills.len())] {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });

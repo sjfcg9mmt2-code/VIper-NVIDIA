@@ -367,9 +367,11 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
+        // Both alternatives enumerate exactly the old sequence, without
+        // allocating a boxed iterator for every selected operation.
+        let ahead = if writes { out.len() } else { copies.len() };
+        for index in 0..ahead {
+            let k = if writes { index } else { copies[index] };
             let (j, at): (usize, u32) = out[k];
             let Some((jr, jw)) = reads_writes(&does[j]) else {
                 continue;
@@ -399,8 +401,12 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    holder_from(writers.iter().filter(|w| meet((w.from, w.to), (from, to))), from, to)
+}
+
+fn holder_from<'a>(writers: impl Iterator<Item = &'a Writer>, from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
-    for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
+    for w in writers {
         match (&w.shadow, found) {
             (None, _) => return Err("a read-back or a value behind a flight is written there"),
             (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
@@ -416,6 +422,67 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         return Err("no host copy holds all of it");
     }
     Ok(shadow)
+}
+
+/// Immutable interval index for the original writer snapshot. Prefix
+/// maximum ends handle overlapping and nested intervals. Return matches
+/// in original order so refusals and owner selection remain identical.
+/// Appended writers are checked separately; no stale index can omit them.
+struct WriterIndex {
+    entries: Vec<(usize, usize, usize)>,
+    prefix: Vec<usize>,
+    original: usize,
+}
+
+impl WriterIndex {
+    fn new(ranges: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        let mut entries: Vec<_> = ranges.into_iter().enumerate().map(|(i, (a, b))| (a, b, i)).collect();
+        entries.sort_unstable();
+        let original = entries.len();
+        let mut max = 0;
+        let prefix = entries.iter().map(|e| { max = max.max(e.1); max }).collect();
+        Self { entries, prefix, original }
+    }
+
+    fn matches(&self, from: usize, to: usize) -> Vec<usize> {
+        let hi = self.entries.partition_point(|e| e.0 < to);
+        let lo = self.prefix[..hi].partition_point(|&end| end <= from);
+        let mut result: Vec<_> = self.entries[lo..hi].iter()
+            .filter(|e| e.1 > from).map(|e| e.2).collect();
+        result.sort_unstable();
+        result
+    }
+
+    fn holder(&self, writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+        debug_assert!(writers.len() >= self.original);
+        let matches = self.matches(from, to);
+        holder_from(matches.into_iter().map(|i| &writers[i]).chain(
+            writers[self.original..].iter().filter(|w| meet((w.from, w.to), (from, to)))
+        ), from, to)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_writer_index_matches_linear_oracle() {
+    let mut seed = 31u64;
+    for n in [0usize, 1, 16, 256, 2048] {
+        let mut ranges = Vec::new();
+        for _ in 0..n {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a = ((seed >> 32) as usize) % 2048;
+            ranges.push((a, a + ((seed >> 16) as usize % 8192)));
+        }
+        let index = WriterIndex::new(ranges.iter().copied());
+        for a in (0..8192).step_by(31) {
+            for width in [0, 1, 64, 4096] {
+                let b = a + width;
+                let expected: Vec<_> = ranges.iter().enumerate()
+                    .filter(|(_, r)| meet(**r, (a,b))).map(|(i, _)| i).collect();
+                assert_eq!(index.matches(a,b), expected);
+            }
+        }
+    }
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
@@ -710,6 +777,15 @@ impl Host {
             }));
             all
         };
+        let index = (crate::host::native_frame_enabled(1) && writers.len() >= 32)
+            .then(|| WriterIndex::new(writers.iter().map(|w| (w.from,w.to))));
+        if let Some(index) = &index {
+            static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let total = BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            if total.is_power_of_two() {
+                tracing::info!(total, writers=index.original, "native dependency writer index");
+            }
+        }
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
@@ -732,7 +808,10 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, src, src + len)?;
+                    let from = match &index {
+                        Some(index) => index.holder(&writers, src, src + len)?,
+                        None => holder(&writers, src, src + len)?,
+                    };
                     held.insert((src, len), from.clone());
                     from
                 }
@@ -755,7 +834,10 @@ impl Host {
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = match &index {
+                        Some(index) => index.holder(&writers, dst, dst + len)?,
+                        None => holder(&writers, dst, dst + len)?,
+                    };
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
