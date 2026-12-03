@@ -162,6 +162,22 @@ pub(crate) fn native_world_enabled(which: &str) -> bool {
     flags & bit != 0
 }
 
+/// Independent production experiments. Keep all disabled unless explicit.
+pub(crate) fn native_production_enabled(which: &str) -> bool {
+    static FLAGS: OnceLock<u8> = OnceLock::new();
+    let flags=*FLAGS.get_or_init(|| {
+        let mut flags=0u8;
+        for (i,name) in ["LEVELS","UPLOADS","RETRY","FAILSTOP"].iter().enumerate() {
+            if std::env::var_os(format!("VICTORY_NATIVE_PRODUCTION_{name}")).is_some_and(|v|v=="1") {
+                flags|=1<<i;
+            }
+        }
+        tracing::info!(flags,"native production core flags: levels=1 uploads=2 retry=4 failstop=8");
+        flags
+    });
+    flags & match which { "LEVELS"=>1,"UPLOADS"=>2,"RETRY"=>4,"FAILSTOP"=>8,_=>0 } != 0
+}
+
 pub(crate) fn headroom() -> Option<u64> {
     let bytes = HEADROOM.load(Ordering::Relaxed);
     (bytes != u64::MAX).then_some(bytes)

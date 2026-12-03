@@ -3672,7 +3672,20 @@ impl State {
             // title mapped: again in 120 frames, as before).
             let again = match partly {
                 Some(mapped) => Some((frame + 1, mapped)),
-                None => (!whole).then_some((frame + 120, 0)),
+                None => (!whole).then(|| {
+                    let retry=if crate::residency::native_production_enabled("RETRY") && !baking && !required {
+                        native_incomplete_retry(crate::residency::headroom(),room,
+                            crate::residency::pressured() || crate::residency::critical_commit())
+                    } else {120};
+                    if retry<120 {
+                        static RETRIES:AtomicU64=AtomicU64::new(0);
+                        let total=RETRIES.fetch_add(1,Ordering::Relaxed)+1;
+                        if total.is_power_of_two() {
+                            tracing::info!(total,retry, "native incomplete texture retry");
+                        }
+                    }
+                    (frame.saturating_add(retry),0)
+                }),
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
@@ -6075,6 +6088,20 @@ fn native_stream_budget_preserves_pressure_and_bounded_growth() {
     assert_eq!(native_stream_budget(b,16,4096,true,healthy,true),(b,16));
     assert_eq!(native_stream_budget(b,16,4096,false,healthy,false),(b,16));
     assert_eq!(native_stream_budget(256 << 20,25,4096,true,healthy,false),(256 << 20,25));
+}
+
+fn native_incomplete_retry(headroom:Option<u64>,room:bool,pressure:bool)->u64 {
+    if room && !pressure && headroom.is_some_and(|n|n>=6<<30) {8} else {120}
+}
+
+#[cfg(test)]
+#[test]
+fn native_incomplete_retry_guard() {
+    assert_eq!(native_incomplete_retry(Some(6<<30),true,false),8);
+    assert_eq!(native_incomplete_retry(Some((6<<30)-1),true,false),120);
+    assert_eq!(native_incomplete_retry(None,true,false),120);
+    assert_eq!(native_incomplete_retry(Some(8<<30),false,false),120);
+    assert_eq!(native_incomplete_retry(Some(8<<30),true,true),120);
 }
 
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {

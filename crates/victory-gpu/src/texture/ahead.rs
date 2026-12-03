@@ -309,18 +309,25 @@ impl Worker {
 
     fn work(self) {
         let mut value = 0;
+        let bounded=crate::residency::native_production_enabled("UPLOADS");
+        let failstop=crate::residency::native_production_enabled("FAILSTOP");
+        let mut jobs = Vec::with_capacity(BATCH.1);
         loop {
-            let mut jobs = Vec::new();
+            debug_assert!(jobs.is_empty());
             {
                 let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
                 while queue.is_empty() {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
                 let mut bytes = 0;
-                while bytes < BATCH.0 && jobs.len() < BATCH.1
-                    && let Some(job) = queue.pop_front()
-                {
-                    bytes += job.staging.read as u64;
+                while bytes < BATCH.0 && jobs.len() < BATCH.1 {
+                    let Some(next)=queue.front() else {break};
+                    let next_bytes=next.staging.read as u64;
+                    // A single oversized admitted job is allowed to progress.
+                    // Never pull a second job across the byte ceiling.
+                    if bounded && !batch_accepts(bytes,next_bytes,jobs.len(),BATCH.0) {break;}
+                    let job=queue.pop_front().expect("front observed under queue lock");
+                    bytes=bytes.saturating_add(next_bytes);
                     jobs.push(job);
                 }
             }
@@ -332,14 +339,29 @@ impl Worker {
                 Ok(()) => observe(1, 1),
                 Err(e) => {
                     observe(if submitted { 3 } else { 2 }, 1);
-                    observe(10, jobs.len() as u64);
                     tracing::warn!(error = %e, submitted, jobs = jobs.len(), "uploads ahead did not run");
+                    if failstop {
+                        // No descriptor publication or fence/resource reuse
+                        // after an unproven copy. Recovery needs a generation-
+                        // aware retry protocol; stop this diagnostic run instead.
+                        tracing::error!(error=%e,submitted,jobs=jobs.len(),"native upload fail-stop: completion unproven");
+                        std::process::exit(1);
+                    }
+                    observe(10, jobs.len() as u64);
                     // Legacy completion retained intentionally. Safe recovery
                     // requires descriptor requeue and post-submit lifetimes.
                 }
             }
             report_uploads();
-            finish(jobs);
+            if bounded {
+                static BATCHES: AtomicU64=AtomicU64::new(0);
+                let total=BATCHES.fetch_add(1,Relaxed)+1;
+                if total.is_power_of_two() {
+                    tracing::info!(total,jobs=jobs.len(),bytes=jobs.iter().map(|j|j.staging.read as u64).sum::<u64>(),
+                        "native upload bounded batch");
+                }
+            }
+            finish(&mut jobs);
         }
     }
 
@@ -402,15 +424,19 @@ impl Job {
 }
 
 /// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
-    for job in &jobs {
+fn batch_accepts(current:u64,next:u64,count:usize,limit:u64)->bool {
+    count==0 || current.checked_add(next).is_some_and(|n|n<=limit)
+}
+
+fn finish(jobs: &mut Vec<Arc<Job>>) {
+    for job in jobs.iter() {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
-    for job in &jobs {
+    for job in jobs.iter() {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
         let bytes = STATS[1].fetch_add(job.staging.read as u64, Relaxed) + job.staging.read as u64;
@@ -440,6 +466,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         LANDED.notify_all();
     }
     crate::descriptor::host::flip_now();
+    jobs.clear();
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -456,6 +483,14 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_upload_batch_bounds() {
+        assert!(batch_accepts(0,32,0,16));
+        assert!(batch_accepts(8,8,1,16));
+        assert!(!batch_accepts(8,9,1,16));
+        assert!(!batch_accepts(u64::MAX,1,1,u64::MAX));
+    }
 
     #[test]
     fn v24_ahead_limit_respects_headroom_and_rollback() {

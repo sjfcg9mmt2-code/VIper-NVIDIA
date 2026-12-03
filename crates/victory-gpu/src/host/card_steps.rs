@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use super::*;
 use crate::shadow::Shadow;
+#[path = "dependency_levels.rs"]
+mod dependency_levels;
 
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
@@ -369,6 +371,21 @@ fn plan_with(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usi
                 return Err("a fill of memory the card cannot be given the bytes of reads what it writes");
             }
             _ => {}
+        }
+    }
+    if crate::residency::native_production_enabled("LEVELS") && order.len() >= 128 {
+        let began=std::time::Instant::now();
+        let accesses: Vec<_> = order.iter().filter_map(|&i| reads_writes(&does[i]).map(|rw|(i,rw))).collect();
+        let ranges: Vec<_> = accesses.iter().map(|&(_,rw)|rw).collect();
+        if let Some(levels)=dependency_levels::levels(&ranges) {
+            let max_level=levels.iter().copied().max().unwrap_or(0);
+            static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let total=COUNT.fetch_add(1,Ordering::Relaxed)+1;
+            if total.is_power_of_two() {
+                tracing::info!(total, steps=accesses.len(), max_level, us=began.elapsed().as_micros() as u64,
+                    "native dependency levels indexed");
+            }
+            return Ok(accesses.into_iter().zip(levels).map(|((i,_),l)|(i,l)).collect());
         }
     }
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
