@@ -232,6 +232,10 @@ pub(crate) fn drain() -> usize {
     if !way.is_empty() {
         observe(8, 1);
         if upload_metrics() { tracing::warn!(remaining = way.len(), "V22 upload drain timeout"); }
+        if crate::residency::native_production_enabled("RECOVERY") && crate::residency::native_production_enabled("FAILSTOP") {
+            tracing::error!(remaining=way.len(),"native upload fail-stop: bake drain incomplete");
+            std::process::exit(1);
+        }
     }
     waiting
 }
@@ -251,6 +255,10 @@ pub(crate) fn listed(copy: &HostTexture) {
     if way.iter().any(|(serial, _)| *serial == copy.serial) {
         observe(7, 1);
         if upload_metrics() { tracing::warn!(serial = copy.serial, "V22 upload listed timeout"); }
+        if crate::residency::native_production_enabled("RECOVERY") && crate::residency::native_production_enabled("FAILSTOP") {
+            tracing::error!(serial=copy.serial,"native upload fail-stop: conflicting copy still pending");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -307,10 +315,11 @@ impl Worker {
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         let mut value = 0;
         let bounded=crate::residency::native_production_enabled("UPLOADS");
         let failstop=crate::residency::native_production_enabled("FAILSTOP");
+        let recovery=failstop && crate::residency::native_production_enabled("RECOVERY");
         let mut jobs = Vec::with_capacity(BATCH.1);
         loop {
             debug_assert!(jobs.is_empty());
@@ -333,8 +342,28 @@ impl Worker {
             }
             value += 1;
             let mut submitted = false;
-            let result = self.copy(&jobs, value, &mut submitted);
+            let mut result = self.copy(&jobs, value, &mut submitted);
             observe(0, 1);
+            // Only a failure strictly before submission permits one retry.
+            // Preserve the jobs and callbacks; recreate recording objects.
+            if recovery && result.is_err() && !submitted {
+                if let Some(host)=crate::host::host() {
+                    match Worker::new(&host.device,self.queue.clone()) {
+                        Ok(replacement)=>{
+                            observe(2,1);
+                            tracing::warn!(jobs=jobs.len(),"native upload pre-submit retry");
+                            self=replacement;
+                            value=1;
+                            result=self.copy(&jobs,value,&mut submitted);
+                            observe(0,1);
+                            if result.is_ok() {
+                                tracing::info!(jobs=jobs.len(),"native upload pre-submit recovered");
+                            }
+                        }
+                        Err(e)=>tracing::warn!(error=%e,"native upload replacement failed"),
+                    }
+                }
+            }
             match result {
                 Ok(()) => observe(1, 1),
                 Err(e) => {
@@ -392,6 +421,13 @@ impl Worker {
             });
             if let Some(start) = fence { observe(6, start.elapsed().as_micros() as u64); }
             result?;
+            if crate::residency::native_production_enabled("RECOVERY") {
+                let completed=self.fence.GetCompletedValue();
+                if !crate::native_readiness::fence_complete(completed,value) {
+                    tracing::error!(completed,expected=value,"native upload fence unproven");
+                    return Err(windows::core::Error::empty());
+                }
+            }
         }
         Ok(())
     }

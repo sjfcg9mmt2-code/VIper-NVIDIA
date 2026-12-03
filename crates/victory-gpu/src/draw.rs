@@ -33,6 +33,30 @@ pub(crate) fn v25_descriptor_log(frames: f64) {
         "V25 descriptor table reuse census (existing identity and epoch checks)");
 }
 
+// Recorder acceptance is not evidence of resident LOD or actual GPU draws.
+static NATIVE_GEOMETRY: [[AtomicU64;2];6]=[const { [const {AtomicU64::new(0)};2] };6];
+fn geometry_note(kind:usize,accepted:bool) {
+    if crate::residency::native_production_enabled("GEOMETRY") {
+        NATIVE_GEOMETRY[kind][usize::from(accepted)].fetch_add(1,Ordering::Relaxed);
+    }
+}
+struct GeometryAttempt { kind:Option<usize>, accepted:bool }
+impl Drop for GeometryAttempt {
+    fn drop(&mut self) {
+        if let Some(kind)=self.kind {geometry_note(kind,self.accepted);}
+    }
+}
+pub(crate) fn native_geometry_log(frames:f64) {
+    if !crate::residency::native_production_enabled("GEOMETRY") {return;}
+    for (kind,counters) in ["draw","indexed","mesh","indirect draw","indirect indexed","indirect mesh"].into_iter().zip(&NATIVE_GEOMETRY) {
+        let [refused,accepted]=counters.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
+        if refused!=0 || accepted!=0 {
+            tracing::info!(kind,accepted,refused,accepted_per_frame=accepted as f64/frames.max(1.0),
+                refused_per_frame=refused as f64/frames.max(1.0),"native geometry command census (not LOD readiness)");
+        }
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -4506,6 +4530,7 @@ impl State {
                 }
                 Err(_) => false,
             };
+        geometry_note(2,ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4978,6 +5003,7 @@ impl State {
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        geometry_note(0,ran);
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -5174,6 +5200,7 @@ impl State {
             once!("indexed rectangles not drawn");
         }
         let ran = !lost && self.prepare(list, true);
+        geometry_note(1,ran);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -5277,6 +5304,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let mut geometry=GeometryAttempt{kind:match kind {0=>Some(3),1=>Some(4),10=>Some(5),_=>None},accepted:false};
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5576,6 +5604,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        geometry.accepted=true;
         true
     }
 }

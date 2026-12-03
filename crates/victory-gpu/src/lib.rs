@@ -45,6 +45,8 @@ mod heap_marks;
 mod host;
 #[cfg(windows)]
 mod independent_native;
+#[cfg(any(windows,test))]
+mod native_readiness;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
