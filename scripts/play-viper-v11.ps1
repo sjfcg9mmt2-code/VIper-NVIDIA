@@ -6,7 +6,7 @@ param(
     [switch]$NativeFrameCore,
     [switch]$NativeWorldCore,
     [switch]$NativeProductionCore,
-    [ValidateSet('Levels','Uploads','Retry','Failstop','Recovery','Geometry')][string[]]$DisableNativeProduction = @(),
+    [ValidateSet('Levels','Uploads','Retry','Failstop','Recovery','Geometry','Submission')][string[]]$DisableNativeProduction = @(),
     [ValidateSet('Streaming','Lighting','Planner')][string[]]$DisableNativeWorld = @(),
     [ValidateSet('Ranges','Dependencies','Workers','FrontRefresh')][string[]]$DisableNativeFrame = @(),
     [ValidateSet('baseline','retire','geometry','repair','all','v113','v114','v115','v116','v117','v118','v119')][string]$Stage = 'geometry',
@@ -175,7 +175,7 @@ if ($more.VICTORY_NATIVE_WORLD_STREAMING -eq '1') {
     # Retain bounded frame budgets and existing residency gates.
     $more.VICTORY_TEXTURE_CATCHUP = '0'
 }
-foreach ($feature in @('Levels','Uploads','Retry','Failstop','Recovery','Geometry')) {
+foreach ($feature in @('Levels','Uploads','Retry','Failstop','Recovery','Geometry','Submission')) {
     $more[('VICTORY_NATIVE_PRODUCTION_' + $feature.ToUpperInvariant())] = if ($NativeProductionCore -and $feature -notin $DisableNativeProduction) { '1' } else { '0' }
 }
 if ($more.VICTORY_NATIVE_PRODUCTION_FAILSTOP -ne '1') { $more.VICTORY_NATIVE_PRODUCTION_RECOVERY = '0' }

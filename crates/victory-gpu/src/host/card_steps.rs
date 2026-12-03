@@ -8,6 +8,8 @@ use super::*;
 use crate::shadow::Shadow;
 #[path = "dependency_levels.rs"]
 mod dependency_levels;
+#[path = "submission_index.rs"]
+mod submission_index;
 
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
@@ -359,7 +361,11 @@ fn plan_with(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usi
             if let Some((_, w)) = reads_writes(d)
                 && w.0 < w.1
             {
-                join_ranges(&mut behind, [w]);
+                if crate::residency::native_production_enabled("SUBMISSION") {
+                    submission_index::insert_range(&mut behind,w);
+                } else {
+                    join_ranges(&mut behind, [w]);
+                }
             }
             continue;
         }
@@ -810,7 +816,7 @@ impl Host {
             }));
             all
         };
-        let index = (crate::host::native_frame_enabled(1) && writers.len() >= 32)
+        let mut index = (crate::host::native_frame_enabled(1) && writers.len() >= 32)
             .then(|| WriterIndex::new(writers.iter().map(|w| (w.from,w.to))));
         if let Some(index) = &index {
             static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -886,6 +892,12 @@ impl Host {
                         copy: true,
                     });
                     held.clear();
+                    // Rebuild only after a bounded number of appends.
+                    // Until then the original index scans every appended writer.
+                    if crate::residency::native_production_enabled("SUBMISSION")
+                        && index.as_ref().is_some_and(|i|writers.len()-i.original>=128) {
+                        index=Some(WriterIndex::new(writers.iter().map(|w|(w.from,w.to))));
+                    }
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
@@ -934,10 +946,21 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+        let buckets=crate::residency::native_production_enabled("SUBMISSION")
+            .then(||submission_index::Buckets::new(ops.iter().map(|op|op.level),levels)).flatten();
+        if buckets.is_some(){
+            static BATCHES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+            let total=BATCHES.fetch_add(1,Ordering::Relaxed)+1;
+            if total.is_power_of_two(){
+                tracing::info!(total,operations=ops.len(),levels=levels+1,"native stable submission buckets");
+            }
+        }
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
         for level in 0..=levels {
-            let mut reads = Vec::new();
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
+            reads.clear();writes.clear();
+            let mut visit=|i:usize| {
+                let op=&ops[i];
                 let len = op.len as u64;
                 let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
                 // (Each place once.)
@@ -949,6 +972,11 @@ impl Host {
                     To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
                     To::Slot(..) => {}
                 }
+            };
+            if let Some(b)=&buckets{
+                for &i in b.at(level){visit(i);}
+            }else{
+                for (i,_) in ops.iter().enumerate().filter(|(_,op)|op.level==level){visit(i);}
             }
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
         }
