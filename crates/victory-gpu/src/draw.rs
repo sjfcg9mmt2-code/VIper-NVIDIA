@@ -2886,11 +2886,15 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
-            BAKED_MS.store(0, Ordering::Relaxed);
-        }
-        if !is_bake && !(first && early_ms > 0) {
+        let ready_first=crate::asked_for!("VICTORY_OBJECTIVE_ASSETS");
+        // Legacy gate consumed even by draws without a usable heap. In the
+        // new path reserve the pass only after its prerequisites exist.
+        let mut first=false;
+        if !ready_first {
+            first=FRAME.swap(frame,Ordering::Relaxed)!=frame;
+            if first {BAKED_MS.store(0,Ordering::Relaxed);}
+            if !is_bake && !(first && early_ms>0) {return;}
+        } else if !is_bake && (early_ms==0 || FRAME.load(Ordering::Relaxed)==frame) {
             return;
         }
         let Some(heap) = self
@@ -2905,6 +2909,16 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        if ready_first {
+            first=FRAME.swap(frame,Ordering::Relaxed)!=frame;
+            if first {
+                BAKED_MS.store(0,Ordering::Relaxed);
+                static PASSES:AtomicU64=AtomicU64::new(0);
+                let total=PASSES.fetch_add(1,Ordering::Relaxed)+1;
+                if total.is_power_of_two(){tracing::info!(total,frame,is_bake,"objective assets: first eligible heap pass");}
+            }
+            if !is_bake && !(first && early_ms>0){return;}
+        }
         if is_bake {
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
@@ -3315,6 +3329,16 @@ impl State {
                 served = false;
                 break;
             }
+            // A generation known to have been superseded is not useful
+            // speculative work. Unknown marks still take the old path.
+            // Required bakes retain all their original checks and behavior.
+            if crate::asked_for!("VICTORY_OBJECTIVE_ASSETS") && !baking && !required
+                && host.texture_slot_write(index).is_some_and(|current|current!=0 && current!=write) {
+                static STALE:AtomicU64=AtomicU64::new(0);
+                let total=STALE.fetch_add(1,Ordering::Relaxed)+1;
+                if total.is_power_of_two(){tracing::info!(total,"objective assets: superseded request skipped");}
+                continue;
+            }
             outcome(slot_outcome::TAKEN);
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -3698,8 +3722,21 @@ impl State {
                 Some(mapped) => Some((frame + 1, mapped)),
                 None => (!whole).then(|| {
                     let retry=if crate::residency::native_production_enabled("RETRY") && !baking && !required {
-                        native_incomplete_retry(crate::residency::headroom(),room,
-                            crate::residency::pressured() || crate::residency::critical_commit())
+                        let headroom=crate::residency::headroom();
+                        let pressure=crate::residency::pressured() || crate::residency::critical_commit();
+                        let retry=if crate::asked_for!("VICTORY_OBJECTIVE_ASSETS") {
+                            objective_retry(headroom,room,pressure)
+                        } else {native_incomplete_retry(headroom,room,pressure)};
+                        if crate::asked_for!("VICTORY_OBJECTIVE_ASSETS") {
+                            static DECISIONS:[AtomicU64;5]=[const {AtomicU64::new(0)};5];
+                            let reason=if !room{0}else if pressure{1}else if headroom.is_none(){2}else if retry==120{3}else{4};
+                            let total=DECISIONS[reason].fetch_add(1,Ordering::Relaxed)+1;
+                            if total.is_power_of_two(){
+                                tracing::info!(total,reason,headroom_mib=?headroom.map(|v|v>>20),room,pressure,retry,
+                                    "objective assets: incomplete retry decision (0 room,1 pressure,2 unknown,3 low,4 accelerated)");
+                            }
+                        }
+                        retry
                     } else {120};
                     if retry<120 {
                         static RETRIES:AtomicU64=AtomicU64::new(0);
@@ -6117,6 +6154,27 @@ fn native_stream_budget_preserves_pressure_and_bounded_growth() {
     assert_eq!(native_stream_budget(b,16,4096,true,healthy,true),(b,16));
     assert_eq!(native_stream_budget(b,16,4096,false,healthy,false),(b,16));
     assert_eq!(native_stream_budget(256 << 20,25,4096,true,healthy,false),(256 << 20,25));
+}
+
+// Conservative intermediate tier only outside existing pressure mode.
+fn objective_retry(headroom:Option<u64>,room:bool,pressure:bool)->u64 {
+    if !room || pressure {return 120;}
+    match headroom {
+        Some(n) if n>=6<<30=>8,
+        Some(n) if n>=4<<30=>24,
+        _=>120,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn objective_retry_preserves_pressure_floor(){
+    assert_eq!(objective_retry(Some(6<<30),true,false),8);
+    assert_eq!(objective_retry(Some(4<<30),true,false),24);
+    assert_eq!(objective_retry(Some((4<<30)-1),true,false),120);
+    assert_eq!(objective_retry(Some(8<<30),true,true),120);
+    assert_eq!(objective_retry(Some(8<<30),false,false),120);
+    assert_eq!(objective_retry(None,true,false),120);
 }
 
 fn native_incomplete_retry(headroom:Option<u64>,room:bool,pressure:bool)->u64 {

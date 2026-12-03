@@ -473,14 +473,17 @@ pub(crate) fn sync_heaps() {
         let records_a_job = if v116 && before.len() >= 4096 { base_records.max(256) } else { base_records };
         if v116 { crate::host::v116_count(21, (before.len().div_ceil(base_records) - before.len().div_ceil(records_a_job)) as u64); }
         let of_tables = std::sync::atomic::AtomicU64::new(0);
+        let grouped=crate::asked_for!("VICTORY_OBJECTIVE_SUBMISSION");
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+            let mut local=0u64;
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
+                    if grouped {local+=1;}else{of_tables.fetch_add(1,Relaxed);}
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
             }
+            if local!=0 {of_tables.fetch_add(local,Relaxed);}
         });
         let of_tables = of_tables.into_inner();
         tabled += of_tables;

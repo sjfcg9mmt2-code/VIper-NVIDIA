@@ -1346,7 +1346,9 @@ impl Due {
     /// Up to `max` of them, in the order [`TextureQueue::due`] serves them.
     #[cfg(test)]
     fn order(self, max: usize) -> Vec<(u32, u64)> {
-        self.ordered(max).0
+        // The legacy-order test must not inherit the launcher's fairness
+        // settings. Explicit policy tests cover the new ordering.
+        self.ordered_with(max, true, false).0
     }
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of

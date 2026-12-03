@@ -6,6 +6,8 @@ param(
     [switch]$NativeFrameCore,
     [switch]$NativeWorldCore,
     [switch]$NativeProductionCore,
+    [switch]$MilestoneObjectives,
+    [ValidateSet('Timing','Assets','Submission','Telemetry')][string[]]$DisableObjective = @(),
     [ValidateSet('Levels','Uploads','Retry','Failstop','Recovery','Geometry','Submission')][string[]]$DisableNativeProduction = @(),
     [ValidateSet('Streaming','Lighting','Planner')][string[]]$DisableNativeWorld = @(),
     [ValidateSet('Ranges','Dependencies','Workers','FrontRefresh')][string[]]$DisableNativeFrame = @(),
@@ -256,10 +258,16 @@ if ($V24) {
     $more.VICTORY_V24_READBACK_PLAN = $(if ('ReadbackPlan' -notin $DisableV24) { '1' } else { '0' })
 }
 
+foreach ($objective in @('Timing','Assets','Submission','Telemetry')) {
+    $more[('VICTORY_OBJECTIVE_' + $objective.ToUpperInvariant())] = if ($MilestoneObjectives -and $objective -notin $DisableObjective) { '1' } else { '0' }
+}
+if ($more.VICTORY_OBJECTIVE_TIMING -eq '1') {
+    $more.VICTORY_TIMER_LOG = '1'
+}
 $more.VICTORY_LOG = 'info'
 $more.VICTORY_V22_STORAGE_FIT = if ($WorldStreaming) { '1' } else { '0' }
-$more.VICTORY_V22_STORAGE_METRICS = if ($StorageMetrics) { '1' } else { '0' }
-$more.VICTORY_V22_MEMORY_METRICS = if ($MemoryMetrics) { '1' } else { '0' }
+$more.VICTORY_V22_STORAGE_METRICS = if ($StorageMetrics -or $more.VICTORY_OBJECTIVE_TELEMETRY -eq '1') { '1' } else { '0' }
+$more.VICTORY_V22_MEMORY_METRICS = if ($MemoryMetrics -or $more.VICTORY_OBJECTIVE_TELEMETRY -eq '1') { '1' } else { '0' }
 $more.VICTORY_V22_UPLOAD_METRICS = if ($UploadMetrics -or $NativeProductionCore) { '1' } else { '0' }
 $more.VICTORY_V22_UPLOAD_BUDGET = if ($UploadBudget -or $more.VICTORY_NATIVE_WORLD_STREAMING -eq '1') { '1' } else { '0' }
 if ($PcControls -and (-not $InputCandidate -or $LegacyInput)) { throw '-PcControls requires native -InputCandidate.' }
@@ -288,6 +296,6 @@ if ($InputCandidate) {
     if ($env:VICTORY_RAW_BINDINGS) { $more.VICTORY_RAW_BINDINGS = $env:VICTORY_RAW_BINDINGS }
 }
 if ($more.VICTORY_V11_FINE_OWNERSHIP -eq '1' -and $more.VICTORY_V11_STRICT_GEOMETRY -ne '1') { throw 'Fine ownership requires strict geometry.' }
-Write-Host "V11 experiment: $Stage; fine ownership=$($more.VICTORY_V11_FINE_OWNERSHIP); lighting=$($more.VICTORY_V11_LIGHTING); shadow=$($more.VICTORY_V11_SHADOW_FILTER); DLSS Quality; no frame generation; CPU readback enabled"
+Write-Host "Runtime profile: $Stage; fine ownership=$($more.VICTORY_V11_FINE_OWNERSHIP); lighting=$($more.VICTORY_V11_LIGHTING); shadow=$($more.VICTORY_V11_SHADOW_FILTER); DLSS Quality; no frame generation; CPU readback enabled"
 # Keep all other settings identical, including the mapped-memory budget.
-& "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build $build -SeriesS -Dlss quality -NoFrameGenReady -Fps 1000 -IgnoreSavedSettings -More $more
+& "$PSScriptRoot\play-foxhound.ps1" -Exe $Exe -Build $build -SeriesS -Dlss quality -NoFrameGenReady -Fps $(if ($more.VICTORY_OBJECTIVE_TIMING -eq '1') {30} else {1000}) -IgnoreSavedSettings -More $more

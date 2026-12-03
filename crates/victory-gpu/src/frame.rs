@@ -33,7 +33,13 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
 /// title's (zero: no wait). Read once.
+fn preserve_title_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OBJECTIVE_TIMING").is_some_and(|v|v=="1"))
+}
+
 fn asked() -> Option<Duration> {
+    if preserve_title_pacing() { return None; }
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
@@ -74,6 +80,7 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 /// performance counter, so a shorter interval is a higher frame rate, not a
 /// faster game. Values outside 1,000..=1,000,000 are ignored.
 fn interval_override() -> Option<Duration> {
+    if preserve_title_pacing() { return None; }
     static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *OVERRIDE.get_or_init(|| {
         let us = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?.trim().parse::<u64>().ok()?;
@@ -104,6 +111,9 @@ pub(crate) extern "system" fn set_interval(
     // first, then VICTORY_FRAME_INTERVAL_US (our clock alone).
     let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
+    if preserve_title_pacing() {
+        tracing::info!(interval_us=interval.as_micros() as u64,period, "objective timing: title frame interval preserved");
+    }
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -220,6 +230,9 @@ pub(crate) extern "system" fn wait(
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
+    if preserve_title_pacing() {
+        wait_census(kind, hr == TIMEOUT, wait.min(limit), origin && hr == TIMEOUT && flags & TOKEN_ON_TIMEOUT != 0);
+    }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
@@ -242,6 +255,26 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+// Low-frequency census of waits; no change to token or audio semantics.
+fn wait_census(kind:u32,timeout:bool,requested:Duration,early_origin:bool) {
+    static COUNTS:[[AtomicU64;3];3]=[const {[const {AtomicU64::new(0)};3]};3];
+    static EARLY:AtomicU64=AtomicU64::new(0);
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    static START:std::sync::OnceLock<Instant>=std::sync::OnceLock::new();
+    let c=&COUNTS[(kind as usize).min(2)];
+    c[0].fetch_add(1,Ordering::Relaxed);
+    c[1].fetch_add(u64::from(timeout),Ordering::Relaxed);
+    c[2].fetch_add(requested.as_micros() as u64,Ordering::Relaxed);
+    if early_origin {EARLY.fetch_add(1,Ordering::Relaxed);}
+    let now=START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let next=NEXT.load(Ordering::Relaxed);
+    if now>=next && NEXT.compare_exchange(next,now.saturating_add(5000),Ordering::Relaxed,Ordering::Relaxed).is_ok(){
+        let stats=COUNTS.each_ref().map(|c|c.each_ref().map(|v|v.swap(0,Ordering::Relaxed)));
+        tracing::info!(frame=current(),origin=?stats[0],vblank=?stats[1],flip=?stats[2],
+            early_origins=EARLY.swap(0,Ordering::Relaxed),"objective timing census: waits, timeouts, requested sleep us");
+    }
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame

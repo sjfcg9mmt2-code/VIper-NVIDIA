@@ -22,6 +22,14 @@ $markers=[ordered]@{
     'Bounded upload batch exercised'='native upload bounded batch'
     'Short texture retry exercised'='native incomplete texture retry'
     'Upload fail-stop encountered'='native upload fail-stop'
+    'Title pacing preserved'='objective timing: title frame interval preserved'
+    'Frame wait census'='objective timing census'
+    'Eligible early heap pass'='objective assets: first eligible heap pass'
+    'Superseded request skipped'='objective assets: superseded request skipped'
+    'Incomplete retry decision'='objective assets: incomplete retry decision'
+    'Memory pressure events'='host memory pressure:'
+    'Memory metrics'='V22 memory metrics'
+    'Unsupported pipeline requests'='a pipeline creation method that is not implemented'
 }
 $counts=@{}; foreach($k in $markers.Keys){$counts[$k]=0}
 $rt='UNKNOWN'
@@ -65,9 +73,11 @@ if($rows.Count -gt 0){
         MeanSampleFrameMs=[math]::Round($ms.Average,2)
         MaxSampleFrameMs=$ms.Maximum
         SamplesWithinBudget=$passed
+        PeakWaiting=($rows|Measure-Object Waiting -Maximum).Maximum
         LastWaiting=$rows[$rows.Count-1].Waiting
         LastMissingPipeline=$rows[$rows.Count-1].MissingPipeline
         LastOmittedRT=$rows[$rows.Count-1].OmittedRT
     }|Format-List
 }else{Write-Host 'No matching periodic gameplay samples; inspect log or lower MinimumDraws.'}
+Write-Host 'Markers count log lines, not unique operations; some counters are emitted only at powers of two.'
 Write-Host 'Periodic samples are not individual-frame percentiles or display FPS. RT request/zero omissions do not prove native RT. Visual readiness requires capture.'

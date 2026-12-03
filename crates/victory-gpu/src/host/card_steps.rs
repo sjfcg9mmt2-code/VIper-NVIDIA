@@ -946,7 +946,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        let buckets=crate::residency::native_production_enabled("SUBMISSION")
+        // No indexing advantage for a single level or very small lists.
+        // Preserve the original order in both paths.
+        let use_buckets=crate::residency::native_production_enabled("SUBMISSION")
+            && (!crate::asked_for!("VICTORY_OBJECTIVE_SUBMISSION") || (levels>0 && ops.len()>=32));
+        let buckets=use_buckets
             .then(||submission_index::Buckets::new(ops.iter().map(|op|op.level),levels)).flatten();
         if buckets.is_some(){
             static BATCHES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
