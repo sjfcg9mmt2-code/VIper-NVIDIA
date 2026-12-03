@@ -4,6 +4,8 @@ param(
     [string]$NativeBridgeDll,
     [switch]$NativeRefreshBatch,
     [switch]$NativeFrameCore,
+    [switch]$NativeWorldCore,
+    [ValidateSet('Streaming','Lighting','Planner')][string[]]$DisableNativeWorld = @(),
     [ValidateSet('Ranges','Dependencies','Workers','FrontRefresh')][string[]]$DisableNativeFrame = @(),
     [ValidateSet('baseline','retire','geometry','repair','all','v113','v114','v115','v116','v117','v118','v119')][string]$Stage = 'geometry',
     [ValidateSet('0','1')][string]$Umcl = '0',
@@ -162,6 +164,15 @@ foreach ($feature in @('Ranges','Dependencies','Workers','FrontRefresh')) {
     $key = if ($feature -eq 'FrontRefresh') { 'FRONT_REFRESH' } else { $feature.ToUpperInvariant() }
     $more[('VICTORY_NATIVE_FRAME_' + $key)] = if ($NativeFrameCore -and $feature -notin $DisableNativeFrame) { '1' } else { '0' }
 }
+foreach ($feature in @('Streaming','Lighting','Planner')) {
+    $more[('VICTORY_NATIVE_WORLD_' + $feature.ToUpperInvariant())] = if ($NativeWorldCore -and $feature -notin $DisableNativeWorld) { '1' } else { '0' }
+}
+if ($more.VICTORY_NATIVE_WORLD_STREAMING -eq '1') {
+    $more.VICTORY_V20_TEXTURE_FAIR = '1'
+    $more.VICTORY_V20_TEXTURE_EVENTS = '1'
+    # Retain bounded frame budgets and existing residency gates.
+    $more.VICTORY_TEXTURE_CATCHUP = '0'
+}
 $more.VICTORY_UMCL = $Umcl
 if ($CanonicalArena -and (-not $V24 -or $Umcl -ne '1' -or 'CanonicalOwnership' -in $DisableV24)) { throw '-CanonicalArena requires -V24 -Umcl 1 with CanonicalOwnership enabled.' }
 $more.VICTORY_V24_CANONICAL_ARENA = $(if ($CanonicalArena) { '1' } else { '0' })
@@ -244,7 +255,7 @@ $more.VICTORY_V22_STORAGE_FIT = if ($WorldStreaming) { '1' } else { '0' }
 $more.VICTORY_V22_STORAGE_METRICS = if ($StorageMetrics) { '1' } else { '0' }
 $more.VICTORY_V22_MEMORY_METRICS = if ($MemoryMetrics) { '1' } else { '0' }
 $more.VICTORY_V22_UPLOAD_METRICS = if ($UploadMetrics) { '1' } else { '0' }
-$more.VICTORY_V22_UPLOAD_BUDGET = if ($UploadBudget) { '1' } else { '0' }
+$more.VICTORY_V22_UPLOAD_BUDGET = if ($UploadBudget -or $more.VICTORY_NATIVE_WORLD_STREAMING -eq '1') { '1' } else { '0' }
 if ($PcControls -and (-not $InputCandidate -or $LegacyInput)) { throw '-PcControls requires native -InputCandidate.' }
 if ($RemoteDesktop -and (-not $PcControls -or -not $InputCandidate -or $LegacyInput)) { throw '-RemoteDesktop requires -InputCandidate -PcControls.' }
 $more.VICTORY_REMOTE_MOUSE = $(if ($RemoteDesktop) { '1' } else { '0' })

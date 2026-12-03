@@ -1359,7 +1359,12 @@ impl Due {
         let started = std::time::Instant::now();
         let again = self.again.len();
         let fresh = self.fresh.len();
-        let (order, known, selected_fresh) = self.ordered_with(max, bounded, fair);
+        let native = crate::residency::native_world_enabled("STREAMING");
+        let (order, known, selected_fresh) = if native {
+            self.ordered_with_policy(max, bounded, fair, true)
+        } else {
+            self.ordered_with(max, bounded, fair)
+        };
         for (counter, value) in V20_TEXTURE_ORDER.iter().zip([
             1, again as u64, fresh as u64, order.len() as u64,
             selected_fresh as u64, started.elapsed().as_micros() as u64,
@@ -1372,15 +1377,23 @@ impl Due {
     /// Select exactly the requested prefix of the legacy ordering unless
     /// fairness is explicitly enabled. A write number is unique in its heap.
     fn ordered_with(self, max: usize, bounded: bool, fair: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, usize) {
+        self.ordered_with_policy(max, bounded, fair, false)
+    }
+
+    fn ordered_with_policy(self, max: usize, bounded: bool, fair: bool, early_fresh: bool) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, usize) {
         let Due { mut again, mut fresh } = self;
         // Keep the normal retry-first policy for uncongested queues and for
         // a single request. On overload, reserve up to one quarter of the
         // selection for fresh writes; never reorder within either class.
         let reserve = if fair && max > 1 && !fresh.is_empty()
-            && again.len().saturating_add(fresh.len()) > max {
+            && (again.len().saturating_add(fresh.len()) > max || (early_fresh && !again.is_empty())) {
             fresh.len().min((max / 4).max(1))
         } else { 0 };
-        let retry_count = again.len().min(max - reserve);
+        // If all work fits in the selection, interleave without dropping
+        // any retries. The wall-clock pass can still stop before max.
+        let retry_count = if early_fresh && again.len().saturating_add(fresh.len()) <= max {
+            again.len()
+        } else { again.len().min(max - reserve) };
         let fresh_count = fresh.len().min(max - retry_count);
         if bounded && retry_count < again.len() {
             again.select_nth_unstable_by(retry_count, |a, b| b.2.cmp(&a.2));
@@ -1435,6 +1448,19 @@ impl Due {
         }
         (order, known, fresh_count)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_fresh_prefix_does_not_drop_retry_metadata() {
+    let known = (8,16,9,1,2);
+    let (order, metadata, fresh) = Due {
+        again: vec![(1, 10, 100, Some(known)), (1, 11, 101, None)],
+        fresh: vec![(2, 20, 102)],
+    }.ordered_with_policy(4096, true, true, true);
+    assert_eq!(order, vec![(20,102),(11,101),(10,100)]);
+    assert_eq!(metadata, vec![None,None,Some(known)]);
+    assert_eq!(fresh,1);
 }
 
 impl TextureQueue {

@@ -3228,6 +3228,24 @@ impl State {
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        // A bounded backlog response rather than the legacy 3x time burst.
+        // Apply only to ordinary speculative work, never a required bake or
+        // its early pass. Unknown headroom retains the original budget.
+        let (per_frame, span) = if crate::residency::native_world_enabled("STREAMING")
+            && !catchup && !baking && !required && PASS_BUDGET.get().is_none() && asked.is_none()
+        {
+            let (bytes, ms) = native_stream_budget(per_frame, span.as_millis().min(u64::MAX as u128) as u64,
+                census[1], room, crate::residency::headroom(),
+                crate::residency::pressured() || crate::residency::critical_commit());
+            if bytes > per_frame || ms > span.as_millis() as u64 {
+                static BOOSTS: AtomicU64 = AtomicU64::new(0);
+                let total = BOOSTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if total.is_power_of_two() {
+                    tracing::info!(total, due=census[1], bytes, ms, "native world backlog budget");
+                }
+            }
+            (bytes, std::time::Duration::from_millis(ms))
+        } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -6030,6 +6048,35 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
+// Keep the old time/byte budget unless a substantial queue is actually
+// due and both physical/commit headroom and device room are known healthy.
+// Additional work is bounded; existing prefetch_limit and per-allocation
+// residency checks still apply downstream.
+fn native_stream_budget(bytes: u64, ms: u64, due: u64, room: bool,
+    headroom: Option<u64>, pressure: bool) -> (u64, u64)
+{
+    if !room || pressure || !headroom.is_some_and(|n| n >= 6 << 30) || due < 1024 {
+        return (bytes, ms);
+    }
+    let extra = if due >= 4096 { 4 } else { 2 };
+    (bytes.max(bytes.saturating_add(bytes / 4).min(192 << 20)),
+        ms.max(ms.saturating_add(extra).min(20)))
+}
+
+#[cfg(test)]
+#[test]
+fn native_stream_budget_preserves_pressure_and_bounded_growth() {
+    let b = 128 << 20;
+    let healthy = Some(7 << 30);
+    assert_eq!(native_stream_budget(b,16,4096,true,healthy,false),(160 << 20,20));
+    assert_eq!(native_stream_budget(b,16,1024,true,healthy,false),(160 << 20,18));
+    assert_eq!(native_stream_budget(b,16,1023,true,healthy,false),(b,16));
+    assert_eq!(native_stream_budget(b,16,4096,true,None,false),(b,16));
+    assert_eq!(native_stream_budget(b,16,4096,true,healthy,true),(b,16));
+    assert_eq!(native_stream_budget(b,16,4096,false,healthy,false),(b,16));
+    assert_eq!(native_stream_budget(256 << 20,25,4096,true,healthy,false),(256 << 20,25));
+}
+
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;

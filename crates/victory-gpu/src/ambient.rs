@@ -346,6 +346,23 @@ float3 seen(int2 p, float2 size) {
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
+#ifdef NATIVE_LIGHT_STABLE
+// A narrow continuous selection band at the point where the two
+// one-sided depth derivatives would otherwise exchange abruptly.
+float3 stable_derivative(float3 left, float3 centre, float3 right) {
+    float dl=abs(left.z-centre.z), dr=abs(right.z-centre.z);
+    float band=max(1e-6,0.1*min(dl,dr)+0.0001*centre.z);
+    return lerp(centre-left,right-centre,smoothstep(-band,band,dl-dr));
+}
+float3 stable_normal(float3 dy,float3 dx,float3 c) {
+    float3 cross_n=cross(dy,dx);
+    float mag=dot(cross_n,cross_n);
+    if (isnan(mag)||isinf(mag)||mag<=1e-20) return float3(0,0,-1);
+    float3 n=cross_n*rsqrt(mag);
+    return dot(n,c)>0.0 ? -n : n;
+}
+#endif
+
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
 [RootSignature(RS)]
@@ -629,10 +646,15 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     if (c.z >= 999.0) return;
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+#ifdef NATIVE_LIGHT_STABLE
+    float3 dx=stable_derivative(l,c,r),dy=stable_derivative(u,c,d);
+    float3 n=stable_normal(dy,dx,c);
+#else
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
+#endif
     float3 v = normalize(c);
     float3 ray = v - 2.0 * dot(v, n) * n;
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
@@ -738,10 +760,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+#ifdef NATIVE_LIGHT_STABLE
+    float3 dx=stable_derivative(l,c,r),dy=stable_derivative(u,c,d);
+    float3 n=stable_normal(dy,dx,c);
+#else
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
+#endif
     // How open it is (as in beloooo's cd9f78ce).
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
@@ -752,7 +779,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #else
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
 #endif
+#ifdef NATIVE_LIGHT_STABLE
+    float shade_weight=smoothstep(1.0,2.0,px)*(1.0-smoothstep(380.0,400.0,c.z));
+    if (strength > 0.0 && shade_weight > 0.0) {
+#else
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+#endif
         float sum = 0.0;
         const int N = 12;
         for (int i = 0; i < N; i++) {
@@ -773,6 +805,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
+#ifdef NATIVE_LIGHT_STABLE
+        open=lerp(1.0,open,shade_weight);
+#endif
     }
     float3 found;
     if (constant > 0.0) {
@@ -912,7 +947,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         let depth = if crate::host::v118_enabled("depth") { "#define V118_DEPTH 1\n" } else { "" };
         let stable=if crate::host::v119_enabled("stable") { "#define V119_STABLE 1\n" } else { "" };
         let reflection=if crate::host::v119_enabled("reflect") { "#define V119_REFLECT 1\n" } else { "" };
-        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}{shadow}{energy}{gather}{aggregate}{spatial}{depth}{stable}{reflection}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let native_light = if crate::residency::native_world_enabled("LIGHTING") { "#define NATIVE_LIGHT_STABLE 1\n" } else { "" };
+        let code = crate::host::compile(&format!("{variant}{local}{half}{light}{feedback}{shadow}{energy}{gather}{aggregate}{spatial}{depth}{stable}{reflection}{native_light}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {

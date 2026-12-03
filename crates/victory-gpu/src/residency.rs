@@ -145,6 +145,23 @@ pub(crate) fn refresh() {
     }
 }
 
+/// Opt-in independent native-world workstreams. Log effective bits once.
+pub(crate) fn native_world_enabled(which: &str) -> bool {
+    static FLAGS: OnceLock<u8> = OnceLock::new();
+    let flags = *FLAGS.get_or_init(|| {
+        let mut flags = 0u8;
+        for (i, feature) in ["STREAMING", "LIGHTING", "PLANNER"].iter().enumerate() {
+            if std::env::var_os(format!("VICTORY_NATIVE_WORLD_{feature}")).is_some_and(|v| v == "1") {
+                flags |= 1 << i;
+            }
+        }
+        tracing::info!(flags, "native world core flags: streaming=1 lighting=2 planner=4");
+        flags
+    });
+    let bit = match which { "STREAMING" => 1, "LIGHTING" => 2, "PLANNER" => 4, _ => 0 };
+    flags & bit != 0
+}
+
 pub(crate) fn headroom() -> Option<u64> {
     let bytes = HEADROOM.load(Ordering::Relaxed);
     (bytes != u64::MAX).then_some(bytes)

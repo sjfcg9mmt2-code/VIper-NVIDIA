@@ -257,6 +257,10 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
 fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+    plan_with(does, stage, by_order, behind, crate::residency::native_world_enabled("PLANNER"))
+}
+
+fn plan_with(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>, compact: bool) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
@@ -267,7 +271,13 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let mut taken_count=0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    // Immutable closure candidates in original order. Refreshes and other
+    // non-copy/fill steps still participate in the other safety checks.
+    let mut candidates = Vec::new();
     for (i, d) in does.iter().enumerate() {
+        if compact && matches!(d, Does::Copy { .. } | Does::Fill { to: true, .. }) {
+            candidates.push(i);
+        }
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
@@ -275,12 +285,13 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             _ => {}
         }
     }
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
     while !more.is_empty() {
         if fast { crate::host::v119_count(14,1); }
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
-        let (mut reads, mut writes) = (Vec::new(), Vec::new());
-        for i in std::mem::take(&mut more) {
+        for i in more.drain(..) {
             takes(&does[i])?;
             if fast && !taken[i] {
                 taken_count+=1;
@@ -295,14 +306,19 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
                 writes.push(w);
             }
         }
-        join_ranges(&mut read, reads);
+        join_ranges(&mut read, reads.drain(..));
         if writes.iter().any(|w| w.0 < w.1) {
-            join_ranges(&mut written, writes);
+            join_ranges(&mut written, writes.drain(..));
+        } else {
+            writes.clear();
         }
         if (if fast { taken_count } else { taken.iter().filter(|t| **t).count() }) > MOST {
             return Err("too many steps depend on it");
         }
-        for (i, d) in does.iter().enumerate() {
+        let count = if compact { candidates.len() } else { does.len() };
+        for pos in 0..count {
+            let i = if compact { candidates[pos] } else { pos };
+            let d = &does[i];
             // A fill that cannot be taken is looked at below.
             if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
                 continue;
@@ -1044,6 +1060,40 @@ mod tests {
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
         plan(does, 2, true, &mut None).unwrap()
+    }
+
+    #[test]
+    fn native_compact_planner_matches_original() {
+        let mut seed = 19u64;
+        for n in [0usize,1,17,100,512] {
+            for _ in 0..32 {
+                let mut does = Vec::new();
+                for i in 0..n {
+                    seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let a=((seed>>32) as usize)%2048;
+                    let b=((seed>>16) as usize)%2048;
+                    let len=1+(seed as usize%32);
+                    let asked=seed&128!=0;
+                    does.push(match seed%8 {
+                        0=>copy(a,b,len,asked),
+                        1|2=>fill(a,len,asked),
+                        3=>stuck(a,len),
+                        4=>Does::Placed{dst:a,src:b,len},
+                        5=>Does::Read{from:a,to:a+len,asked:false},
+                        _=>Does::Refresh{shadow:i,from:a,to:a+len},
+                    });
+                }
+                for stage in [1,2] {
+                    for by_order in [false,true] {
+                        let (mut old_behind,mut new_behind)=(None,None);
+                        let old=plan_with(&does,stage,by_order,&mut old_behind,false);
+                        let new=plan_with(&does,stage,by_order,&mut new_behind,true);
+                        assert_eq!(new,old);
+                        assert_eq!(new_behind,old_behind);
+                    }
+                }
+            }
+        }
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands
