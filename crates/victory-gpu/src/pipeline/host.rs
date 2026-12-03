@@ -773,7 +773,7 @@ impl HostPipeline {
                 // SAFETY: the description points at live data.
                 |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
                 // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+                || unsafe { crate::independent_native::pipeline(&host.device, desc) },
             )
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
@@ -1063,7 +1063,7 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok((crate::independent_native::root(device, bytes)?, bytes.to_vec()))
     }
 }
 

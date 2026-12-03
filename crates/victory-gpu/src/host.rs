@@ -10169,13 +10169,12 @@ impl Host {
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+            crate::independent_native::committed_buffer(
+                    &self.device,
                     &heap,
                     not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
                     &mut buffer,
                 )
                 .and_then(|()| {
@@ -11458,12 +11457,12 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
-            self.device.CreateCommittedResource(
+            crate::independent_native::committed_buffer(
+                &self.device,
                 &heap,
                 not_resident(),
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
-                None,
                 &mut buffer,
             )
         };
