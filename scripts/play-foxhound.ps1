@@ -58,6 +58,19 @@ if ($ResumeMore) {
         if (-not $More.ContainsKey($property.Name)) { $More[$property.Name] = $property.Value }
     }
 }
+# Preserve only the explicitly opted-in native backend path, not arbitrary
+# inherited switches. Put it in More before environment reset and restart
+# snapshot construction. An explicit empty override disables the bridge.
+if (-not $More.ContainsKey('VICTORY_IC175_DLL') -and $env:VICTORY_IC175_DLL) {
+    $More['VICTORY_IC175_DLL'] = [string]$env:VICTORY_IC175_DLL
+}
+if ($More.ContainsKey('VICTORY_IC175_DLL') -and $More['VICTORY_IC175_DLL']) {
+    $nativeDll = Get-Item -LiteralPath $More['VICTORY_IC175_DLL'] -ErrorAction Stop
+    if ($nativeDll.PSIsContainer -or $nativeDll.Name -ine 'independent_gdk175.dll') {
+        throw 'Expected the trusted locally built independent_gdk175.dll.'
+    }
+    $More['VICTORY_IC175_DLL'] = $nativeDll.FullName
+}
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and VICTORY_PRELOAD=1, read here before the
 # switches below are cleared).
 $preload = $Preload -or $env:VICTORY_PRELOAD -eq '1'
@@ -151,6 +164,8 @@ foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
+# Never accept a DLL path from saved menu settings alone.
+$settings.Remove('VICTORY_IC175_DLL')
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
@@ -199,6 +214,11 @@ $log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload switches: " + (($settings.GetEnumerator() | Where-Object { $_.Name -ne 'VICTORY_MENU_MORE_JSON' } | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
+if ($settings.VICTORY_IC175_DLL) {
+    $nativeHash = (Get-FileHash -LiteralPath $settings.VICTORY_IC175_DLL -Algorithm SHA256 -ErrorAction Stop).Hash
+    $nativeReceipt = "IC175 requested: path=$($settings.VICTORY_IC175_DLL) sha256=$nativeHash"
+    $writer.WriteLine("# $nativeReceipt"); Write-Host $nativeReceipt
+}
 # A menu preference is not a measured render resolution. The Series S
 # profile does not apply the Series X image patches; actual resource
 # dimensions must be obtained from the renderer/Streamline log.

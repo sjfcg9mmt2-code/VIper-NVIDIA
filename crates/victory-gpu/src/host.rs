@@ -9732,14 +9732,46 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_refresh_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
+                // Same V118 group sizes, same per-copy predicates and
+                // completion boundary; only the accounting is reduced.
+                static GROUP_COUNT: OnceLock<bool> = OnceLock::new();
+                let grouped = *GROUP_COUNT.get_or_init(|| {
+                    let enabled = std::env::var_os("VICTORY_NATIVE_REFRESH_BATCH").is_some_and(|v| v == "1");
+                    tracing::info!(enabled, "native refresh grouped accounting requested");
+                    enabled
                 });
+                if grouped && crate::host::v118_enabled("refresh") && refreshes.len() >= 256 {
+                    let n = refreshes.len();
+                    let chunk = if n >= 2048 { 16 } else if n >= 1024 { 8 } else { 4 };
+                    let began = std::time::Instant::now();
+                    crate::host::v118_count(9, n as u64);
+                    crate::host::v118_count(10, n.div_ceil(chunk) as u64);
+                    let clean = crate::shadow::wide_refresh_count(n, chunk, move |i| {
+                        let (shadow, from, to) = &refreshes[i];
+                        if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                            true
+                        } else {
+                            Self::update(shadow, *from, *to);
+                            false
+                        }
+                    });
+                    FLUSHES[2].fetch_add(clean, Ordering::Relaxed);
+                    crate::host::v118_count(11, began.elapsed().as_micros() as u64);
+                    static GROUPED_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let total = GROUPED_BATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if total.is_power_of_two() {
+                        tracing::info!(total, entries=n, clean, chunk, "native refresh grouped accounting");
+                    }
+                } else {
+                    crate::shadow::wide_refresh_each(refreshes.len(), move |i| {
+                        let (shadow, from, to) = &refreshes[i];
+                        if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Self::update(shadow, *from, *to);
+                    });
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

@@ -1,6 +1,8 @@
 # V11 controlled experiments. Compare the same scene, same camera and same duration.
 param(
     [Parameter(Mandatory)][string]$Exe,
+    [string]$NativeBridgeDll,
+    [switch]$NativeRefreshBatch,
     [ValidateSet('baseline','retire','geometry','repair','all','v113','v114','v115','v116','v117','v118','v119')][string]$Stage = 'geometry',
     [ValidateSet('0','1')][string]$Umcl = '0',
     [switch]$V24,
@@ -149,6 +151,11 @@ $more = @{
     VICTORY_JOIN_LISTS = $(if ($Stage -eq 'v119' -and 'BatchBoost' -notin $DisableV119 -and 'Submission' -notin $DisableV118) { '80' } elseif ($Stage -in @('v118','v119') -and 'Submission' -notin $DisableV118) { '64' } else { '48' })
     VICTORY_V11_REPAIR_UNREADABLE = $(if ($Stage -eq 'repair') { '1' } else { '0' })
 }
+# Explicit options are carried through the inner launcher's override snapshot.
+if ($PSBoundParameters.ContainsKey('NativeBridgeDll')) {
+    $more.VICTORY_IC175_DLL = $NativeBridgeDll
+}
+$more.VICTORY_NATIVE_REFRESH_BATCH = if ($NativeRefreshBatch) { '1' } else { '0' }
 $more.VICTORY_UMCL = $Umcl
 if ($CanonicalArena -and (-not $V24 -or $Umcl -ne '1' -or 'CanonicalOwnership' -in $DisableV24)) { throw '-CanonicalArena requires -V24 -Umcl 1 with CanonicalOwnership enabled.' }
 $more.VICTORY_V24_CANONICAL_ARENA = $(if ($CanonicalArena) { '1' } else { '0' })

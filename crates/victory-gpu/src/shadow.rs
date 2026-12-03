@@ -2333,6 +2333,43 @@ fn wide_refresh_each_with(n: usize, chunk: usize, work: impl Fn(usize) + Send + 
     });
 }
 
+/// Run the same independent checks exactly once, but reduce clean-result
+/// counts locally per claimed group. The sum is published only after wide()
+/// joins its jobs. No dirty check, copy, or wait is removed.
+pub(crate) fn wide_refresh_count(n: usize, chunk: usize, work: impl Fn(usize) -> bool + Send + Sync + 'static) -> u64 {
+    assert!(chunk > 0);
+    let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let out = count.clone();
+    wide_each(n.div_ceil(chunk), move |group| {
+        let start = group * chunk;
+        let mut clean = 0u64;
+        for i in start..start.saturating_add(chunk).min(n) {
+            clean += u64::from(work(i));
+        }
+        if clean != 0 {
+            out.fetch_add(clean, Ordering::Relaxed);
+        }
+    });
+    count.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_refresh_count_matches_exact_visits() {
+    for n in [0usize, 1, 7, 256, 1025, 2049, 9416] {
+        for chunk in [1usize, 4, 8, 16, 32] {
+            let visits = Arc::new((0..n).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect::<Vec<_>>());
+            let out = visits.clone();
+            let clean = wide_refresh_count(n, chunk, move |i| {
+                out[i].fetch_add(1, Ordering::Relaxed);
+                i % 7 != 0
+            });
+            assert_eq!(clean, (0..n).filter(|i| i % 7 != 0).count() as u64);
+            assert!(visits.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn chunked_refresh_visits_every_index_once() {
