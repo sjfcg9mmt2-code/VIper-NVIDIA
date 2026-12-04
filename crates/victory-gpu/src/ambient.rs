@@ -651,7 +651,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float2 size = float2(width, height);
-    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    uint dw,dh;
+    depth.GetDimensions(dw,dh);
+    if (dw!=width || dh!=height || dw==0 || dh==0) return;
+    int2 p = clamp(int2((float2(at.xy) + 0.5) * size / float2(w, h)),int2(0,0),int2(dw,dh)-1);
+    float sample_depth=depth.Load(int3(p,0));
+    if(isnan(sample_depth)||isinf(sample_depth)||sample_depth<=0.0||sample_depth>1.0) return;
 #ifdef V114_HALF_REFLECTION
     // Range check is necessary but not proof that the candidate is depth.
     // Preserve the title's pixel if the same-size input is not plausible.
@@ -769,6 +774,10 @@ uint pack(float3 c) {
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
+    uint dw,dh,lw,lh;
+    depth.GetDimensions(dw,dh);
+    light.GetDimensions(lw,lh);
+    if(dw!=width || dh!=height || lw!=width || lh!=height) return;
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
     float3 c = seen(p, size);

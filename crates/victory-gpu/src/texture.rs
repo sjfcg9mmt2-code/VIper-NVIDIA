@@ -1067,7 +1067,7 @@ impl PreludeUpload {
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
+                    SubresourceIndex: self.staging.destination(i),
                 },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1149,7 +1149,7 @@ fn record_upload(
             pResource: unsafe { std::mem::transmute_copy(texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: staging.first - staging.level0 + i as u32,
+                SubresourceIndex: staging.destination(i),
             },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1423,6 +1423,10 @@ impl Staging {
     fn part(&self, i: usize) -> (u32, u32) {
         let mips = self.mips - self.first;
         (self.first + i as u32 % mips, i as u32 / mips)
+    }
+
+    fn destination(&self,i:usize)->u32 {
+        destination_subresource(self.level0,self.first,self.mips,i as u32)
     }
 
     /// The host copy holds what the staging buffer was filled from
@@ -2142,6 +2146,29 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
+// The selected mip suffix repeats for each array slice, whereas host
+// subresource numbering includes every mip of each slice.
+fn destination_subresource(base:u32,first:u32,end:u32,i:u32)->u32 {
+    let selected=end-first;
+    (i/selected)*(end-base)+(first-base)+(i%selected)
+}
+
+#[cfg(test)]
+#[test]
+fn partial_array_upload_destinations(){
+    let actual:Vec<_>=(0..6).map(|i|destination_subresource(1,3,6,i)).collect();
+    assert_eq!(actual,vec![2,3,4,7,8,9]);
+    for base in 0..8 {
+        for end in base+1..=8 {
+            for first in base..end {
+                let expected:Vec<_>=(0..6).flat_map(|slice|(first..end).map(move |mip|slice*(end-base)+mip-base)).collect();
+                let actual:Vec<_>=(0..expected.len() as u32).map(|i|destination_subresource(base,first,end,i)).collect();
+                assert_eq!(actual,expected);
+            }
+        }
+    }
+}
+
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
@@ -2183,19 +2210,34 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     };
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
-    let mut total = 0;
-    // SAFETY: outputs for `count` subresources.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &d,
-            first - level0,
-            count,
-            0,
-            Some(footprints.as_mut_ptr()),
-            Some(rows.as_mut_ptr()),
-            None,
-            Some(&mut total),
-        );
+    let mut total = 0u64;
+    let selected=mips-first;
+    let slices=count/selected;
+    // Each slice's selected mip suffix is contiguous, but the suffixes
+    // across slices are not. Query each separately at offset zero and
+    // concatenate at D3D12's 512-byte placement alignment.
+    for slice in 0..slices {
+        let at=(slice*selected) as usize;
+        let mut bytes=0u64;
+        let base=total.checked_add(511)? & !511;
+        // SAFETY: the arrays have selected writable entries from at.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &d,destination_subresource(level0,first,mips,slice*selected),
+                selected,0,Some(footprints.as_mut_ptr().add(at)),
+                Some(rows.as_mut_ptr().add(at)),None,Some(&mut bytes),
+            );
+        }
+        if bytes==0 || bytes==u64::MAX {return None;}
+        for f in &mut footprints[at..at+selected as usize] {
+            f.Offset=f.Offset.checked_add(base)?;
+        }
+        total=base.checked_add(bytes)?;
+    }
+    if slices>1 && first>level0 {
+        static FIXED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+        let total=FIXED.fetch_add(1,std::sync::atomic::Ordering::Relaxed)+1;
+        if total.is_power_of_two(){tracing::info!(total,slices,first,level0,mips,"objective material: partial array footprint corrected");}
     }
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),

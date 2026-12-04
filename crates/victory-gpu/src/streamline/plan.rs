@@ -271,7 +271,7 @@ pub const IDENTITY: abi::Float4x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0],
 /// plane past 1e30 (or not finite) is at infinity. Degenerate inputs give
 /// the identity.
 pub fn projection(near: f32, far: f32, fov_y: f32, aspect: f32, inverted: bool) -> abi::Float4x4 {
-    if !(near > 0.0 && fov_y > 0.0 && fov_y < std::f32::consts::PI && aspect > 0.0) || near.is_nan() {
+    if !(near > 0.0 && fov_y > 0.0 && fov_y < std::f32::consts::PI && aspect > 0.0) || !near.is_finite() || !aspect.is_finite() {
         return IDENTITY;
     }
     let y = 1.0 / (fov_y * 0.5).tan();
