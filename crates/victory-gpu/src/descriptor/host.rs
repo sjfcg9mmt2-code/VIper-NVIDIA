@@ -1397,6 +1397,9 @@ impl Due {
             again.len()
         } else { again.len().min(max - reserve) };
         let fresh_count = fresh.len().min(max - retry_count);
+        let selective=crate::asked_for!("VICTORY_OBJECTIVE_ASSETS");
+        // Zero selected items need neither partition nor sort.
+        if selective && retry_count==0 {again.clear();}
         if bounded && retry_count < again.len() {
             again.select_nth_unstable_by(retry_count, |a, b| b.2.cmp(&a.2));
             again.truncate(retry_count);
@@ -1407,6 +1410,7 @@ impl Due {
         let oldest = fresh_count / 2;
         // The legacy sequence takes alternating extrema. Partition both ends
         // without sorting the middle of a large queue that cannot be served.
+        if selective && fresh_count==0 {fresh.clear();}
         if bounded && fresh_count < fresh.len() {
             if newest > 0 {
                 fresh.select_nth_unstable_by(newest, |a, b| b.2.cmp(&a.2));

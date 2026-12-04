@@ -81,3 +81,16 @@ No new numeric build label. Tested reference 33de39e, log 2026-12-03 23:00 AEDT:
 - Telemetry: enable existing storage/memory measurements, add report markers and peak waiting. Legacy texture ordering test explicitly selects legacy fairness policy, instead of inheriting environment flags. Windows compile and test pending.
 - Launch opt-in: add -MilestoneObjectives to the existing profile. DisableObjective Timing,Assets,Submission,Telemetry selects rollback. Compare same scene and camera. Timing is an intentional experiment that changes pacing, not a measured performance improvement.
 - Outstanding: title camera and audio-state visibility, exact cause of opening cutscene issue, initial asset availability, missing pipeline semantics, lighting visual correctness, ownership retirement proof and native RT connection. Do not enable an unverified RT builder or infer mesh data from opaque addresses. No claim of all objectives complete or native RT on.
+
+## Consolidated production objectives — follow-up
+
+Opt-in via existing MilestoneObjectives, independent disable switches Ownership, Pipelines and Lighting added. No numeric build designation. Last tested reference 33de39e; preceding timing/assets candidate c073907 remains untested.
+1. Ownership: enable existing bounded async retirement worker only for already-retired D3D12 references; preserve lag, ordering, pressure fallback and generic wrapper thread. Add bounded queue sample and batch preallocation. Complete consumer retirement proof remains blocked.
+2. Concurrency: reuse existing worker and prior submission optimizations; no measured speedup claimed.
+3. Assets: avoid sorting wholly unselected queue classes, retain legacy policy; prior early-pass and retry changes pending. Live asset/LOD identity not established.
+4. Pipelines: categorized creation failure counts, including unavailable translation. No fabricated shader semantics or new unsupported pipeline implementation.
+5. Timing: correlate host presentation request, origin count and submission completion with prior wait census. Not physical present measurement or verified camera fix.
+6. Lighting: projection/history-reset edge census with bounded logging; reject nonfinite explicit shade parameters. No new reflection algorithm or proof of visual correctness.
+7. Native RT: remain blocked on explicit authorized geometry/traversal producer and lifetime evidence. No builder enablement or native RT claim.
+8. Acceptance: report-milestones.ps1 -Log <file> [-TestLog <file>] [-VisualEvidence <text>] gives evidence, never automatically marks milestones complete.
+Windows compilation, regression tests and GPU run pending. Independent Core unchanged. Existing safeguards and previous revision preserved.

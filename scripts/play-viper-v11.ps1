@@ -7,7 +7,7 @@ param(
     [switch]$NativeWorldCore,
     [switch]$NativeProductionCore,
     [switch]$MilestoneObjectives,
-    [ValidateSet('Timing','Assets','Submission','Telemetry')][string[]]$DisableObjective = @(),
+    [ValidateSet('Timing','Assets','Submission','Telemetry','Ownership','Pipelines','Lighting')][string[]]$DisableObjective = @(),
     [ValidateSet('Levels','Uploads','Retry','Failstop','Recovery','Geometry','Submission')][string[]]$DisableNativeProduction = @(),
     [ValidateSet('Streaming','Lighting','Planner')][string[]]$DisableNativeWorld = @(),
     [ValidateSet('Ranges','Dependencies','Workers','FrontRefresh')][string[]]$DisableNativeFrame = @(),
@@ -258,8 +258,13 @@ if ($V24) {
     $more.VICTORY_V24_READBACK_PLAN = $(if ('ReadbackPlan' -notin $DisableV24) { '1' } else { '0' })
 }
 
-foreach ($objective in @('Timing','Assets','Submission','Telemetry')) {
+foreach ($objective in @('Timing','Assets','Submission','Telemetry','Ownership','Pipelines','Lighting')) {
     $more[('VICTORY_OBJECTIVE_' + $objective.ToUpperInvariant())] = if ($MilestoneObjectives -and $objective -notin $DisableObjective) { '1' } else { '0' }
+}
+if ($more.VICTORY_OBJECTIVE_OWNERSHIP -eq '1') {
+    # Existing bounded worker only receives D3D12 resources already past
+    # the retirement gate. Pressure forces inline release.
+    $more.VICTORY_V11_ASYNC_RETIRE = '1'
 }
 if ($more.VICTORY_OBJECTIVE_TIMING -eq '1') {
     $more.VICTORY_TIMER_LOG = '1'

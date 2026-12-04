@@ -400,8 +400,21 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+// Bounded failure categories; count attempts, not unique pipelines or draws.
+fn objective_failure(kind:usize) {
+    if !crate::asked_for!("VICTORY_OBJECTIVE_PIPELINES"){return;}
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static COUNTS:[AtomicU64;6]=[const {AtomicU64::new(0)};6];
+    let total=COUNTS[kind].fetch_add(1,Ordering::Relaxed)+1;
+    if total.is_power_of_two(){
+        let reason=["unsupported interface or stage","shader translation unavailable","root signature","compute PSO","mesh PSO","graphics PSO"][kind];
+        tracing::info!(reason,total,"objective pipeline: failure attempts");
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+    objective_failure(0);
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -450,7 +463,7 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         for (s, _) in &stages {
-            s.translated()?;
+            if s.translated().is_none(){objective_failure(1);return None;}
         }
         let host = host()?;
 
@@ -595,6 +608,7 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                objective_failure(2);
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
                 return None;
             }
@@ -629,6 +643,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    objective_failure(3);
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
                     return None;
@@ -682,6 +697,7 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
+                    objective_failure(4);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
                     return None;
@@ -788,6 +804,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                objective_failure(5);
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
                 return None;

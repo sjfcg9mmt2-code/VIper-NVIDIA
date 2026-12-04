@@ -230,6 +230,23 @@ pub(crate) fn v11_log(frames: f64) {
 static V114_CAMERA: Mutex<Option<crate::streamline::plan::Camera>> = Mutex::new(None);
 pub(crate) fn v114_camera(camera: crate::streamline::plan::Camera) {
     let c = camera.planes_in_order();
+    if crate::asked_for!("VICTORY_OBJECTIVE_LIGHTING") {
+        static CAMERA:Mutex<Option<crate::streamline::plan::Camera>>=Mutex::new(None);
+        let frame=crate::frame::current();
+        let mut old=CAMERA.lock().unwrap_or_else(|e|e.into_inner());
+        let changed=old.as_ref().is_none_or(|p|p.render!=c.render || p.output!=c.output ||
+            p.flags!=c.flags || (p.fov_y-c.fov_y).abs()>0.15 || (p.near-c.near).abs()>0.05);
+        let reset_edge=c.reset && old.as_ref().is_none_or(|p|!p.reset);
+        if changed || reset_edge {
+            static EVENTS:AtomicU64=AtomicU64::new(0);
+            let total=EVENTS.fetch_add(1,AtomicOrdering::Relaxed)+1;
+            if total<=64 || total.is_power_of_two(){
+                tracing::info!(frame,total,reset=c.reset,render=?c.render,output=?c.output,near=c.near,far=c.far,
+                    fov_y=c.fov_y,flags=c.flags,"objective lighting: projection or history transition");
+            }
+        }
+        *old=Some(c);
+    }
     if c.depth_inverted() && c.near.is_finite() && c.near > 0.0
         && c.fov_y.is_finite() && c.fov_y > 0.0 && c.fov_y < std::f32::consts::PI {
         *V114_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
@@ -267,8 +284,10 @@ fn shade() -> [f32; 2] {
         let mut shade = [1.0, 0.6];
         let set = std::env::var("VICTORY_AMBIENT_SHADE").unwrap_or_default();
         for (to, v) in shade.iter_mut().zip(set.split(',')) {
-            if let Ok(v) = v.trim().parse() {
-                *to = v;
+            if let Ok(v) = v.trim().parse::<f32>() {
+                if !crate::asked_for!("VICTORY_OBJECTIVE_LIGHTING") || v.is_finite() {
+                    *to = v;
+                }
             }
         }
         shade

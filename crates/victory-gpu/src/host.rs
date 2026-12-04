@@ -599,7 +599,9 @@ fn release_retired(done: Vec<(u64, Retired)>) {
         drop(done);
         return;
     };
-    let mut batch = Vec::new();
+    let mut batch = if crate::asked_for!("VICTORY_OBJECTIVE_OWNERSHIP") {
+        Vec::with_capacity(done.len().min(RETIRE_BATCH))
+    } else {Vec::new()};
     for (_, item) in done {
         match item {
             resource @ Retired::Resource(_) => {
@@ -4484,6 +4486,19 @@ fn late_line(frames: f64) {
         std::env::var_os("VICTORY_V11_ASYNC_RETIRE").is_some_and(|v| v == "1"),
         crate::residency::pressured()
     );
+    if crate::asked_for!("VICTORY_OBJECTIVE_OWNERSHIP") {
+        let (started,finished)=submissions();
+        let threshold=finished.saturating_sub(bury_lag());
+        let (pending,front,back,eligible_behind_front)={
+            let r=RETIRED.lock().unwrap_or_else(|e|e.into_inner());
+            let eligible=if r.front().is_some_and(|(at,_)|*at>threshold) {
+                r.iter().rev().take(1024).filter(|(at,_)|*at<=threshold).count()
+            }else{0};
+            (r.len(),r.front().map(|(at,_)|*at),r.back().map(|(at,_)|*at),eligible)
+        };
+        tracing::info!(started,finished,threshold,pending,front=?front,back=?back,eligible_behind_front,
+            "objective ownership: retirement queue (tail sample at most 1024)");
+    }
     let own = std::array::from_fn::<_, 4, _>(|i| OWNERSHIP_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let unreadable = crate::shadow::unreadable_under_stats() as f64 / frames;
     tracing::info!(
@@ -10907,6 +10922,19 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        if crate::asked_for!("VICTORY_OBJECTIVE_TIMING") {
+            // Requests only, not physical display delivery.
+            static PRESENTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+            static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+            let total=PRESENTS.fetch_add(1,Ordering::Relaxed)+1;
+            let now=now_ms();
+            let next=NEXT.load(Ordering::Relaxed);
+            if now>=next && NEXT.compare_exchange(next,now.saturating_add(1000),Ordering::Relaxed,Ordering::Relaxed).is_ok(){
+                let (started,finished)=submissions();
+                tracing::info!(frame,origin_frame=crate::frame::current(),total,width,height,overlay=planes.is_some(),
+                    started,finished,"objective timing: presentation request");
+            }
+        }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
