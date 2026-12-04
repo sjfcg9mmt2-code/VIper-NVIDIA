@@ -1433,20 +1433,49 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         (REACTIVE, abi::BUFFER_BIAS_CURRENT_COLOR_HINT, camera.render),
         (OUTPUT, abi::BUFFER_SCALING_OUTPUT_COLOR, output),
     ];
-    let mut resources: Vec<(abi::Resource, u32, [u32; 2])> = kinds
-        .iter()
-        .filter_map(|&(i, kind, size)| {
-            textures[i].as_ref().map(|(t, state)| (abi::Resource::texture(t.as_raw(), *state), kind, size))
-        })
-        .collect();
-    let mut tags: Vec<abi::ResourceTag> = resources
-        .iter_mut()
-        .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_EVALUATE, abi::Extent::sized(*size)))
-        .collect();
-    let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
-    inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
-    // SAFETY: an open command list; inputs that live through the call.
-    let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    // Reuse the actual prepared host textures, existing frame token and SDK
+    // instance. This moves tag construction/evaluation to the native core
+    // without changing options, resource states or camera constants.
+    use crate::independent_native::{self, TemporalInput};
+    let mut native_inputs = [TemporalInput {
+        resource: std::ptr::null_mut(), state: 0, kind: 0, width: 0, height: 0
+    }; 6];
+    let mut count = 0;
+    for &(i, kind, size) in &kinds {
+        if let Some((texture, state)) = &textures[i] {
+            native_inputs[count] = TemporalInput {
+                resource: texture.as_raw(), state: *state, kind,
+                width: size[0], height: size[1]
+            };
+            count += 1;
+        }
+    }
+    // SAFETY: all borrowed COM resources, SDK structures and callbacks stay
+    // alive through this call; the existing SDK lock remains held.
+    let native_result = unsafe {
+        independent_native::temporal_record(abi::SDK_VERSION, list, token,
+            std::ptr::from_ref(&viewport).cast(),
+            sl.evaluate_feature as *const c_void, &native_inputs[..count])
+    };
+    let code = match native_result {
+        Some(code) => code, // Do not retry a native evaluation that failed.
+        None => {
+            let mut resources: Vec<(abi::Resource, u32, [u32; 2])> = kinds
+                .iter()
+                .filter_map(|&(i, kind, size)| {
+                    textures[i].as_ref().map(|(t, state)| (abi::Resource::texture(t.as_raw(), *state), kind, size))
+                })
+                .collect();
+            let mut tags: Vec<abi::ResourceTag> = resources
+                .iter_mut()
+                .map(|(r, kind, size)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_EVALUATE, abi::Extent::sized(*size)))
+                .collect();
+            let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
+            inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
+            // SAFETY: an open command list; inputs live through the call.
+            unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) }
+        }
+    };
     if code != 0 {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }

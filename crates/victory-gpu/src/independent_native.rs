@@ -12,6 +12,18 @@ type Resource=unsafe extern "C" fn(Raw,*const D3D12_HEAP_PROPERTIES,D3D12_HEAP_F
     *const D3D12_RESOURCE_DESC,D3D12_RESOURCE_STATES,*const D3D12_CLEAR_VALUE,*const GUID,*mut Raw)->i32;
 type Unused=unsafe extern "C" fn();
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct TemporalInput {
+    pub resource: Raw,
+    pub state: u32,
+    pub kind: u32,
+    pub width: u32,
+    pub height: u32,
+}
+const _:()=assert!(std::mem::size_of::<TemporalInput>()==24);
+type TemporalRecord=unsafe extern "C" fn(u64,Raw,*const c_void,*const c_void,
+    *const c_void,*const TemporalInput,u32,*mut i32)->i32;
+#[repr(C)]
 struct Api {
     version:u32,size:u32,
     root:Option<Root>,pipeline:Option<Pipeline>,heap:Option<Unused>,
@@ -26,9 +38,12 @@ unsafe extern "system" {
     fn FreeLibrary(module:Raw)->i32;
     fn GetLastError()->u32;
 }
-struct Bridge {root:Root,pipeline:Pipeline,resource:Resource}
+struct Bridge {root:Root,pipeline:Pipeline,resource:Resource,temporal:Option<TemporalRecord>}
 static BRIDGE:OnceLock<Option<Bridge>>=OnceLock::new();
 static ROOTS:AtomicU64=AtomicU64::new(0);
+static TEMPORAL:AtomicU64=AtomicU64::new(0);
+static TEMPORAL_REJECTED:AtomicU64=AtomicU64::new(0);
+static TEMPORAL_FAILED:AtomicU64=AtomicU64::new(0);
 static PIPELINES:AtomicU64=AtomicU64::new(0);
 static RESOURCES:AtomicU64=AtomicU64::new(0);
 static REJECTED:AtomicU64=AtomicU64::new(0);
@@ -61,15 +76,20 @@ fn load(path:PathBuf)->std::result::Result<Bridge,String>{
         return Err("IC175 table size/version mismatch".into())
     }
     let api=unsafe{&*ptr};
+    let temporal=unsafe{GetProcAddress(module,c"ic175_temporal_record_v1".as_ptr())};
+    let temporal=if temporal.is_null(){None}else{
+        Some(unsafe{std::mem::transmute::<Raw,TemporalRecord>(temporal)})
+    };
     let bridge=Bridge{
         root:api.root.ok_or("root callback missing")?,
         pipeline:api.pipeline.ok_or("pipeline callback missing")?,
         resource:api.resource.ok_or("resource callback missing")?,
+        temporal,
     };
     // Keep the DLL loaded for process lifetime; concurrent callers use the
     // same immutable function table. Returned COM objects are native D3D12.
     std::mem::forget(guard);
-    tracing::info!(path=%path.display(),abi=1,"IC175 native bridge loaded");
+    tracing::info!(path=%path.display(),abi=1,native_temporal=bridge.temporal.is_some(),"IC175 native bridge loaded");
     Ok(bridge)
 }
 fn bridge()->Option<&'static Bridge>{
@@ -158,4 +178,25 @@ pub(crate) unsafe fn committed_buffer(device:&ID3D12Device,heap:&D3D12_HEAP_PROP
         }else{count("resource_outside_bridge_scope",&INELIGIBLE)}
     }
     unsafe{device.CreateCommittedResource(heap,flags,desc,state,None,buffer)}
+}
+
+// None means preflight rejection only; the original path can still execute.
+// Some(code) means the host SDK evaluation was invoked exactly once, even if
+// it failed. The caller must not repeat it on the same command list.
+pub(crate) unsafe fn temporal_record(sdk_version:u64,list:Raw,token:*const c_void,
+    viewport:*const c_void,evaluate:*const c_void,inputs:&[TemporalInput])->Option<i32>{
+    let callback=bridge()?.temporal?;
+    let mut code=-1;
+    let hr=unsafe{callback(sdk_version,list,token,viewport,evaluate,
+        inputs.as_ptr(),inputs.len() as u32,&mut code)};
+    if hr!=0 {
+        count("temporal_preflight_rejected",&TEMPORAL_REJECTED);
+        return None;
+    }
+    if code==0 {
+        count("temporal_recorded",&TEMPORAL);
+    } else {
+        count("temporal_sdk_failed",&TEMPORAL_FAILED);
+    }
+    Some(code)
 }
