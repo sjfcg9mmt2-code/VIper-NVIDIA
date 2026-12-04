@@ -28,6 +28,7 @@ $markers=[ordered]@{
     'Ownership queue evidence'='objective ownership: retirement queue'
     'Pipeline failure evidence'='objective pipeline: failure attempts'
     'Projection transitions'='objective lighting: projection or history transition'
+    'Storage completion intervals'='objective completion: storage interval'
     'Eligible early heap pass'='objective assets: first eligible heap pass'
     'Superseded request skipped'='objective assets: superseded request skipped'
     'Incomplete retry decision'='objective assets: incomplete retry decision'

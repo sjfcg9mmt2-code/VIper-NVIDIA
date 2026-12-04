@@ -565,6 +565,55 @@ struct FitStats {
     dispatches: u64,
     queued_us: u64,
     max_queued_us: u64,
+    class_dispatches: [u64;3],
+    class_queue_max_us: [u64;3],
+    max_execution_us: u64,
+    max_before_submit_us: u64,
+    failed_reads: u64,
+    completions: CompletionStats,
+}
+
+#[derive(Default)]
+struct CompletionStats {
+    count:u64,
+    failures:u64,
+    max_submit_us:u64,
+    max_enqueue_us:u64,
+}
+
+impl CompletionStats {
+    fn merge(&mut self, other:Self) {
+        self.count+=other.count;
+        self.failures+=other.failures;
+        self.max_submit_us=self.max_submit_us.max(other.max_submit_us);
+        self.max_enqueue_us=self.max_enqueue_us.max(other.max_enqueue_us);
+    }
+}
+
+fn completion_metrics()->bool {
+    static ON:OnceLock<bool>=OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_OBJECTIVE_COMPLETION").is_some_and(|v|v=="1"))
+}
+static PENDING_REUSE:AtomicU64=AtomicU64::new(0);
+
+/// No error-map split when there is no failure before the marker.
+/// Preserve the first failure in sequence and all later failures.
+fn take_prefix_failure(failures:&mut BTreeMap<u64,HRESULT>,seq:u64)->Option<HRESULT>{
+    if failures.first_key_value().is_none_or(|(&at,_)|at>=seq){return None;}
+    let later=failures.split_off(&seq);
+    std::mem::replace(failures,later).into_values().next()
+}
+
+#[cfg(test)]
+#[test]
+fn completion_failure_prefix_keeps_later_results(){
+    let mut f=BTreeMap::from([(3,INVALID_DATA),(5,END_OF_FILE),(8,E_INVALIDARG)]);
+    assert_eq!(take_prefix_failure(&mut f,3),None);
+    assert_eq!(f.len(),3);
+    assert_eq!(take_prefix_failure(&mut f,8),Some(INVALID_DATA));
+    assert_eq!(f.len(),1);
+    assert_eq!(take_prefix_failure(&mut f,9),Some(E_INVALIDARG));
+    assert!(f.is_empty());
 }
 
 static DECODE_NS: AtomicU64 = AtomicU64::new(0);
@@ -851,6 +900,12 @@ impl Lanes {
         *requests += 1;
         *bytes += u64::from(job.request.destination_size);
         *busy += started.elapsed();
+        if completion_metrics(){
+            self.fit_stats.max_execution_us=self.fit_stats.max_execution_us.max(started.elapsed().as_micros() as u64);
+            if let (Some(enqueued),Some(submitted))=(job.note.enqueued,job.note.submitted){
+                self.fit_stats.max_before_submit_us=self.fit_stats.max_before_submit_us.max(submitted.saturating_duration_since(enqueued).as_micros() as u64);
+            }
+        }
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
@@ -886,6 +941,14 @@ impl Lanes {
                     bypasses = st.bypasses, reserved_waits = st.reserved_waits,
                     oversized = st.oversized, "V22 storage metrics"
                 );
+                if completion_metrics(){
+                    tracing::info!(status_count=st.completions.count,status_failures=st.completions.failures,
+                        max_status_submit_us=st.completions.max_submit_us,max_status_enqueue_us=st.completions.max_enqueue_us,
+                        failed_reads=st.failed_reads,max_execution_us=st.max_execution_us,max_before_submit_us=st.max_before_submit_us,
+                        class_dispatches=?st.class_dispatches,class_queue_max_us=?st.class_queue_max_us,
+                        pending_slot_reuse=PENDING_REUSE.swap(0,Ordering::Relaxed),
+                        "objective completion: storage interval (class low,normal,high)");
+                }
             }
             self.done = Default::default();
             self.bcpack = Default::default();
@@ -969,6 +1032,10 @@ impl Lanes {
             self.fit_stats.dispatches += 1;
             self.fit_stats.queued_us += us;
             self.fit_stats.max_queued_us = self.fit_stats.max_queued_us.max(us);
+            if completion_metrics(){
+                self.fit_stats.class_dispatches[class]+=1;
+                self.fit_stats.class_queue_max_us[class]=self.fit_stats.class_queue_max_us[class].max(us);
+            }
         }
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = if self.fit { self.now.max(preferred_clock) } else { self.clock[class] };
@@ -984,8 +1051,9 @@ impl Lanes {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+                if completion_metrics(){self.fit_stats.failed_reads+=1;}
             }
-            lane.flush();
+            self.fit_stats.completions.merge(lane.flush());
         }
     }
 
@@ -1019,10 +1087,13 @@ impl Lanes {
                     read.note.submitted(&read.request, early);
                     lane.reads.push_back((seq, read));
                 }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Status(mut status) => {
+                    if completion_metrics(){status.submitted_at=Some(std::time::Instant::now());}
+                    lane.statuses.push_back((seq,status));
+                }
             }
         }
-        lane.flush();
+        self.fit_stats.completions.merge(lane.flush());
     }
 }
 
@@ -1047,19 +1118,17 @@ impl Lane {
     }
 
     /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    fn flush(&mut self)->CompletionStats {
+        let mut stats=CompletionStats::default();
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
-                return;
+                break;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
-                return;
+                break;
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
+            let first=take_prefix_failure(&mut self.failures,seq);
             if stream_log::on() {
                 let at = stream_log::now();
                 stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
@@ -1068,7 +1137,15 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            if completion_metrics(){
+                stats.count+=1;
+                stats.failures+=u64::from(first.is_some());
+                let now=std::time::Instant::now();
+                if let Some(t)=status.submitted_at {stats.max_submit_us=stats.max_submit_us.max(now.saturating_duration_since(t).as_micros() as u64);}
+                if let Some(t)=status.enqueued_at {stats.max_enqueue_us=stats.max_enqueue_us.max(now.saturating_duration_since(t).as_micros() as u64);}
+            }
         }
+        stats
     }
 }
 
@@ -1354,6 +1431,8 @@ struct Status {
     index: u32,
     /// For the log.
     enqueued: u64,
+    enqueued_at:Option<std::time::Instant>,
+    submitted_at:Option<std::time::Instant>,
 }
 
 impl Drop for Status {
@@ -1392,10 +1471,17 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
-    entry.store(E_PENDING, Ordering::Release);
+    let measured=completion_metrics();
+    if measured{
+        if entry.swap(E_PENDING,Ordering::AcqRel)==E_PENDING{
+            // Observation only: the API's reuse semantics are unchanged.
+            PENDING_REUSE.fetch_add(1,Ordering::Relaxed);
+        }
+    }else{entry.store(E_PENDING,Ordering::Release);}
     add_ref_instance(array);
     let enqueued = stream_log::now();
-    queue(this, Command::Status(Status { array, index, enqueued }));
+    let enqueued_at=measured.then(std::time::Instant::now);
+    queue(this, Command::Status(Status { array, index, enqueued,enqueued_at,submitted_at:None }));
 }
 
 /// Whether a queue submits itself once half of it is enqueued
@@ -2464,7 +2550,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, enqueued: 0, enqueued_at:None, submitted_at:None })
         };
         l.lanes.get_mut(&1).unwrap().unsubmitted.push(status(0));
         read(&mut l, 1, 0, 1);
@@ -2498,7 +2584,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index, enqueued: 0 })
+            Command::Status(Status { array, index, enqueued: 0, enqueued_at:None, submitted_at:None })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);

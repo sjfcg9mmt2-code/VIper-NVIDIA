@@ -7,7 +7,7 @@ param(
     [switch]$NativeWorldCore,
     [switch]$NativeProductionCore,
     [switch]$MilestoneObjectives,
-    [ValidateSet('Timing','Assets','Submission','Telemetry','Ownership','Pipelines','Lighting')][string[]]$DisableObjective = @(),
+    [ValidateSet('Timing','Assets','Submission','Telemetry','Ownership','Pipelines','Lighting','Completion')][string[]]$DisableObjective = @(),
     [ValidateSet('Levels','Uploads','Retry','Failstop','Recovery','Geometry','Submission')][string[]]$DisableNativeProduction = @(),
     [ValidateSet('Streaming','Lighting','Planner')][string[]]$DisableNativeWorld = @(),
     [ValidateSet('Ranges','Dependencies','Workers','FrontRefresh')][string[]]$DisableNativeFrame = @(),
@@ -37,6 +37,8 @@ param(
     [switch]$InputCandidate,
     [switch]$WorldStreaming,
     [switch]$StorageMetrics,
+    [ValidateSet('handles','one','overlapped','direct')][string]$StorageIo = 'handles',
+    [ValidateSet('None','Air','Diffuse','Specular')][string]$ArtifactIsolation = 'None',
     [switch]$MemoryMetrics,
     [switch]$UploadMetrics,
     [switch]$UploadBudget,
@@ -258,7 +260,7 @@ if ($V24) {
     $more.VICTORY_V24_READBACK_PLAN = $(if ('ReadbackPlan' -notin $DisableV24) { '1' } else { '0' })
 }
 
-foreach ($objective in @('Timing','Assets','Submission','Telemetry','Ownership','Pipelines','Lighting')) {
+foreach ($objective in @('Timing','Assets','Submission','Telemetry','Ownership','Pipelines','Lighting','Completion')) {
     $more[('VICTORY_OBJECTIVE_' + $objective.ToUpperInvariant())] = if ($MilestoneObjectives -and $objective -notin $DisableObjective) { '1' } else { '0' }
 }
 if ($more.VICTORY_OBJECTIVE_OWNERSHIP -eq '1') {
@@ -271,7 +273,16 @@ if ($more.VICTORY_OBJECTIVE_TIMING -eq '1') {
 }
 $more.VICTORY_LOG = 'info'
 $more.VICTORY_V22_STORAGE_FIT = if ($WorldStreaming) { '1' } else { '0' }
-$more.VICTORY_V22_STORAGE_METRICS = if ($StorageMetrics -or $more.VICTORY_OBJECTIVE_TELEMETRY -eq '1') { '1' } else { '0' }
+$more.VICTORY_DSTORAGE_IO = $StorageIo
+$more.VICTORY_V22_STORAGE_METRICS = if ($StorageMetrics -or $more.VICTORY_OBJECTIVE_TELEMETRY -eq '1' -or $more.VICTORY_OBJECTIVE_COMPLETION -eq '1') { '1' } else { '0' }
+# Change just one approximate-light contribution per isolation run.
+# These are diagnostic visual differences, never the production default.
+switch ($ArtifactIsolation) {
+    'Air' { $more.VICTORY_AMBIENT_AIR = '0' }
+    'Diffuse' { $more.VICTORY_AMBIENT = '0' }
+    'Specular' { $more.VICTORY_AMBIENT_SPECULAR = '0' }
+}
+if ($ArtifactIsolation -ne 'None') { Write-Host "Artifact isolation: $ArtifactIsolation (compare identical view; not a fix)" }
 $more.VICTORY_V22_MEMORY_METRICS = if ($MemoryMetrics -or $more.VICTORY_OBJECTIVE_TELEMETRY -eq '1') { '1' } else { '0' }
 $more.VICTORY_V22_UPLOAD_METRICS = if ($UploadMetrics -or $NativeProductionCore) { '1' } else { '0' }
 $more.VICTORY_V22_UPLOAD_BUDGET = if ($UploadBudget -or $more.VICTORY_NATIVE_WORLD_STREAMING -eq '1') { '1' } else { '0' }
